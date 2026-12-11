@@ -1,6 +1,6 @@
 # Development Guide & Dependency Plan
 
-> **Status:** Phase 0 Planning Document. No packages are installed and no source code exists yet.
+> **Status:** Phase 3 Complete (Auth, Document Ingestion, Hybrid Retrieval, LiteLLM Gateway, LangGraph Foundation & Telemetry, AI Assistant UI implemented). Future-phase dependencies (AsyncPostgresSaver, Ragas, Langfuse) remain **Planned** for Phases 4–10.
 
 ---
 
@@ -8,16 +8,15 @@
 
 Verified on `2026-12-10`:
 
-| Tool | Audited Status | Observed Version / Details | Action Required Before Phase 1 |
+| Tool | Audited Status | Observed Version / Details | Notes |
 |---|---|---|---|
-| **Operating System** | Available | Windows 10 Home Single Language (`10.0.19045`, 64-bit) | None |
-| **Python** | Available | `3.12.6` (`C:\Python312\python.exe`) | Create project venv in Phase 1 |
-| **pip / uv** | Available | `pip 24.2`, `uv 0.13.12` | Use `uv` or `venv` + `pip` in Phase 1 |
-| **Node.js / npm** | Available | Node `v22.12.0`, npm `10.9.0` | None |
-| **Git** | Available | `git version 2.46.0.windows.1` | Initialize repo (`git init`) & verify GitHub remote in Phase 1 |
-| **Docker & Compose** | Installed, **Daemon Stopped** | Docker `29.10.1`, Compose `v5.8.1` (`dockerDesktopLinuxEngine` pipe not running) | **Start Docker Desktop** before Phase 1 DB work |
-| **PostgreSQL (native)** | Not installed locally | `psql` not found on PATH / no Postgres Windows service | Will run via **Docker Compose** (recommended) |
-| **Redis (native)** | Not installed locally | `redis-server` not found on PATH / no Redis Windows service | Will run via **Docker Compose** (recommended) |
+| **Operating System** | Available | Windows 10 Home Single Language (`10.0.19045`, 64-bit) | — |
+| **Python** | Available | `3.12.6` (`C:\Python312\python.exe`) | Backend `.venv` created in `backend/.venv` |
+| **pip / uv** | Available | `pip 24.2`, `uv 0.13.12` | Used to provision `backend/.venv` |
+| **Node.js / npm** | Available | Node `v22.12.0`, npm `10.9.0` | `frontend/node_modules` installed |
+| **Git** | Available | `git version 2.46.0.windows.1` | Connected to `origin/main` |
+| **Docker & Compose** | Running | Docker `29.10.1`, Compose `v5.8.1` | Runs `postgres`, `redis`, `backend`, `frontend` |
+| **PostgreSQL & Redis (native)** | Not installed locally | Provided via Docker Compose | `postgres:16-alpine` & `redis:7-alpine` (internal network only) |
 
 ---
 
@@ -66,22 +65,24 @@ All dependencies will be **pinned to exact compatible versions** in `backend/pyp
 
 | Library | Purpose | Why Needed | Compatibility & Notes | Status |
 |---|---|---|---|---|
-| `langgraph` | Agent workflow engine | Stateful graphs, conditional routing, `interrupt()` HITL | Primary orchestrator (`1.x` series) | **Mandatory** |
+| `langgraph` (`1.3.1`) | Agent workflow engine | Stateful graphs, conditional routing, `interrupt()` HITL | **Installed (Phase 3)** |
 | `langgraph-checkpoint-postgres` | Persistent agent memory | Stores graph checkpoints in PostgreSQL | Requires `psycopg[binary,pool]>=3.2` with `autocommit=True, row_factory=dict_row` | **Mandatory** (Phase 6) |
-| `langchain-core` | Core LLM/tool interfaces | Messages, `@tool`, runnables, structured outputs | Keep aligned on `1.x` compatible with `langgraph` | **Mandatory** |
-| `langchain-litellm` | LiteLLM LangChain adapter | `ChatLiteLLM` / `ChatLiteLLMRouter` on `langchain-core` 1.x | **Use instead of `langchain-community`** to avoid legacy deprecation & Pydantic conflicts | **Mandatory** |
-| `litellm` | Multi-provider LLM gateway | Unified interface for Gemini, Groq, Bedrock, OpenAI | Pin carefully alongside `httpx`/`pydantic` | **Mandatory** |
+| `langchain-core` (`1.9.3`) | Core LLM/tool interfaces | Messages, `@tool`, runnables, structured outputs | **Installed (Phase 3)** |
+| `langchain-litellm` (`0.12.0`) | LiteLLM LangChain adapter | `ChatLiteLLM` on `langchain-core` `1.x` | **Installed (Phase 3)** — used instead of legacy `langchain-community` |
+| `litellm` (`1.113.1`) | Multi-provider LLM gateway | Unified interface for Gemini, Groq, optional Bedrock/OpenAI | **Installed (Phase 3)** — uses `LITELLM_LOCAL_MODEL_COST_MAP=True` |
 | `boto3` | AWS SDK | Optional Amazon Bedrock auth, CloudWatch, or S3 backups | Only needed if Bedrock/S3/CloudWatch SDK features are enabled | **Optional** |
 
 ### D. Document Ingestion & Hybrid Retrieval
 
 | Library | Purpose | Why Needed | Compatibility & Notes | Status |
 |---|---|---|---|---|
-| `faiss-cpu` | Dense vector similarity | Local, zero-cost vector index | Works on Python 3.12 x64 Windows & Linux Docker | **Mandatory** |
-| `rank-bm25` | Sparse lexical search | Lightweight BM25 scoring for exact keywords/IDs | Pure Python, fast, zero external services | **Mandatory** |
-| `pypdf` | PDF text extraction | Parses uploaded PDF documents | Lightweight pure-Python PDF parser (Phase 2) | **Mandatory** |
-| `numpy` | Vector math / RRF helpers | Required by `faiss-cpu` and `rank-bm25` | Let `faiss-cpu` version constraint govern `numpy` pin | **Mandatory** |
-| `sentence-transformers` (or API embeddings) | Embedding / optional reranker | Local embeddings or cross-encoder reranking | **Evaluate in Phase 2:** API embeddings (`litellm` / Gemini `text-embedding-004`) avoid heavy PyTorch CPU image bloat (~2 GB) on EC2! | **Optional** |
+| `faiss-cpu` (`1.16.1`) | Dense vector similarity | Local, zero-cost per-user vector index (`IndexIDMap2`) | **Installed (Phase 2)** |
+| `rank-bm25` (`0.2.2`) | Sparse lexical search | Lightweight BM25 scoring persisted as JSON | **Installed (Phase 2)** |
+| `pypdf` (`7.3.1`) | PDF text extraction | Page-by-page PDF parsing | **Installed (Phase 2)** |
+| `python-docx` (`1.2.0`) | DOCX extraction | Paragraph, heading, and table extraction | **Installed (Phase 2)** |
+| `google-genai` (`3.9.0`) | Gemini Embeddings SDK | Official `gemini-embedding-001` API integration | **Installed (Phase 2)** |
+| `celery` (`5.7.0`) | Durable task worker | Redis-backed document ingestion retries & isolation | **Installed (Phase 2)** |
+| `numpy` (`2.5.5`) | Vector math / L2 norm | Required by `faiss-cpu` and cosine normalization | **Installed (Phase 2)** |
 
 ### E. Evaluation & Observability
 
@@ -118,11 +119,13 @@ All dependencies will be **pinned to exact compatible versions** in `backend/pyp
 
 ---
 
-## 4. Planned Local Development Workflow (Starts in Phase 1)
+## 4. Local Development Workflow (Phase 1 Active)
 
-1. Start Docker Desktop so PostgreSQL and Redis containers can run.
-2. Copy `.env.example` to `.env` and add development API keys (Gemini / Groq).
-3. Create backend virtual environment (`uv venv` or `python -m venv .venv`) and install pinned Phase 1 dependencies.
-4. Start infrastructure (`docker compose up -d postgres redis`) and run `alembic upgrade head`.
-5. Run backend (`uvicorn app.main:app --reload`) and frontend (`npm run dev`).
-6. Run quality gates before finishing any phase: `ruff check .`, `mypy app`, `pytest`, and `npm run build` / `npm test`.
+1. Copy `.env.example` to `.env` (never commit `.env`) and generate `JWT_SECRET_KEY`, `POSTGRES_PASSWORD`, and `INITIAL_ADMIN_PASSWORD`.
+2. If port `8000` is occupied on your host (for example by another local project), set `BACKEND_PORT=8001` and `VITE_API_BASE_URL=http://localhost:8001/api/v1` in `.env`.
+3. Start the Docker Compose stack: `docker compose up -d --build`.
+4. Run database migrations: `docker compose exec backend alembic upgrade head`.
+5. Create the initial administrator: `docker compose exec backend python -m app.cli.create_admin`.
+6. Run quality gates:
+   - Backend inside container: `ruff check app tests`, `mypy app tests`, `pytest -v`.
+   - Frontend: `npm run typecheck`, `npm run test`, `npm run build`.

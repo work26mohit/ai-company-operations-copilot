@@ -1,7 +1,7 @@
 # Architecture & Design Specification
 
-> **Status:** Phase 0 Planning Blueprint (**Planned — Not Yet Implemented**).  
-> Detailed runtime endpoints (`docs/API.md`), finalized schema DDL (`docs/DATABASE.md`), and security runbooks (`docs/SECURITY.md`) will be added as corresponding phases are implemented.
+> **Status:** Phases 1, 2, 2.1, and 3 implemented (Auth, Knowledge Ingestion/Retrieval, LiteLLM Gateway, LangGraph Foundation & Telemetry, AI Assistant UI). Phases 4–10 remain **Planned**.  
+> See [`docs/API.md`](API.md), [`docs/DATABASE.md`](DATABASE.md), [`docs/SECURITY.md`](SECURITY.md), and [`docs/DECISIONS.md`](DECISIONS.md) for current implemented specifications.
 
 ---
 
@@ -220,3 +220,15 @@ ai-company-operations-copilot/
 
 ### Rough Cost-Conscious Estimate (Requires Confirmation Before Provisioning)
 - `t3.small` (~$15/mo on-demand) to `t3.medium` (~$30/mo on-demand) in `us-east-1` / `ap-south-1`, plus ~30 GB gp3 EBS (~$2.40–$3/mo), Elastic IP (free while attached to running EC2 in standard single-IP setups, verify current AWS IPv4 public IP charge ~$3.60/mo), CloudWatch Logs (<$2–5/mo for low volume), and optional S3 (<$1/mo). **Total estimated infra baseline: ~$22–$40/month** (excluding external LLM API usage; Gemini/Groq free/low-cost tiers keep dev LLM spend minimal).
+
+---
+
+## 7. Unresolved Production-Hardening Backlog (Carried From Phase 2.1 & Phase 3)
+
+Before production multi-user scaling in Phases 8–10, address these explicitly tracked hardening items:
+
+1. **Shared Quota Limiting Across Workers (Phase 2.1):** Ingestion batches currently react to Gemini `429 RetryInfo` locally inside a single worker task. Concurrent workers sharing the same API key need a Redis-backed shared token/RPM rate limiter so multiple ingestion tasks do not simultaneously exhaust provider quotas.
+2. **Task-Level Batch Checkpoint Recovery (Phase 2.1):** Within-task retries preserve previously embedded batches, but if a Celery worker restarts mid-document or hits `SoftTimeLimitExceeded`, a fresh task retry re-embeds the document from chunk 0. Persist per-batch embedding progress or checkpoint chunk ranges before production ingestion scaling.
+3. **Crash Consistency Between DB & Local Index Files (Phase 2.1):** Atomic `os.replace()` + rollback compensation protect common failures, but a hard `SIGKILL` / power loss between PostgreSQL commit and FAISS/BM25 disk swap still requires calling `POST /api/v1/documents/reindex` (or introducing a two-phase index sync reconciler).
+4. **Processing Lease Renewal / Heartbeat (Phase 2.1):** Stale `processing` recovery (`STALE_PROCESSING_TIMEOUT_MINUTES`) reclaims orphaned documents by `updated_at` age; very large documents on slow quotas should periodically renew a lease heartbeat column/key while actively making progress.
+5. **Phase 3 Stateless Scope & Redis API Rate Limiting:** Phase 3 agent runs are single-turn without `AsyncPostgresSaver` persistence (Phase 6) and without Redis per-user request throttling (Phase 8).

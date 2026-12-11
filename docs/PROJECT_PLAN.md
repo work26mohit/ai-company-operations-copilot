@@ -25,7 +25,7 @@ The proposed 11-phase roadmap (Phase 0–10) is logically sound, with **three im
 
 ---
 
-## Phase 1: Application Foundation and Authentication
+## Phase 1: Application Foundation and Authentication *(Completed)*
 - **Objective:** Establish the runnable FastAPI + PostgreSQL + Redis + React/Vite/TypeScript skeleton with JWT authentication, RBAC, and core database migrations.
 - **Scope:**
   - `.gitignore`, `backend/pyproject.toml` (pinned deps), `docker-compose.yml` (local Postgres + Redis), Alembic setup.
@@ -41,7 +41,7 @@ The proposed 11-phase roadmap (Phase 0–10) is logically sound, with **three im
 
 ---
 
-## Phase 2: Document Ingestion and Hybrid Retrieval
+## Phase 2: Document Ingestion and Hybrid Retrieval *(Completed — Plus Phase 2.1 Hardening)*
 - **Objective:** Build secure document upload, parsing, chunking, metadata persistence, and local hybrid retrieval (FAISS + BM25 + RRF + optional reranker).
 - **Scope:**
   - `documents` and `document_chunks_metadata` models + migration.
@@ -57,18 +57,14 @@ The proposed 11-phase roadmap (Phase 0–10) is logically sound, with **three im
 
 ---
 
-## Phase 3: LiteLLM Gateway and Basic LangGraph Workflow
-- **Objective:** Integrate LiteLLM (`langchain-litellm`) with Gemini/Groq routing and build the foundational typed LangGraph orchestrator + chat persistence.
-- **Scope:**
-  - `conversations`, `messages`, and `agent_runs` models + migration.
-  - LiteLLM service wrapper (`ChatLiteLLM`) with timeouts, retries, provider fallback (Gemini primary -> Groq fallback), and token/cost capture.
-  - Typed LangGraph `StateGraph` with supervisor/intent router node, basic direct response node, `recursion_limit`, and structured output routing.
-  - Chat API endpoints (`POST /chat`, `GET /conversations`, `GET /conversations/{id}`) + basic Frontend Chat page.
-- **Dependencies:** Phase 2 complete; valid Gemini or Groq API key in `.env` (mocked in unit tests).
-- **Deliverables:** `agents/` base graph, LiteLLM gateway module, conversation history persistence, minimal Chat UI.
-- **Testing Requirements:** Mocked LLM unit tests for graph state transitions, conditional routing, retry limits, and fallback behavior; integration tests for conversation ownership isolation.
-- **Acceptance Criteria:** Typed LangGraph workflow routes prompts cleanly via LiteLLM and persists conversations without exposing raw tracebacks or hidden reasoning.
-- **Must NOT Implement Yet:** Operations tools, HITL interrupts, Research Agent, or Ragas.
+## Phase 3: LiteLLM Gateway and Basic LangGraph Workflow *(Completed)*
+- **Objective:** Integrate in-process LiteLLM (`langchain-litellm`) with Gemini/Groq capability-aware routing, `langchain-core`, typed `StateGraph` conditional routing, structured intent outputs, safe read-only demonstration tools, execution telemetry (`agent_runs`, `tool_executions`), and the AI Assistant UI (`/assistant`).
+- **Scope (Delivered):**
+  - `LiteLLMGateway` with single-owner bounded retries, `LITELLM_LOCAL_MODEL_COST_MAP=True`, `gemini/gemini-2.5-flash` primary & `groq/openai/gpt-oss-20b` fallback, and structured output validation + bounded repair (`IntentClassification`).
+  - `ToolRegistry` enforcing explicit allowlists, RBAC, Pydantic validation, timeouts, and read-only Phase 3 demo tools (`calculate`, `get_current_datetime`, `get_platform_capabilities`).
+  - Stateless LangGraph `StateGraph` (`validate_input -> classify_intent -> generate_response / execute_tools / handle_unavailable_intent / handle_error -> format_final_response`) with step/tool/input/time limits.
+  - `agent_runs` and `tool_executions` migration `0003_agent_telemetry` + authenticated `/api/v1/agents/{capabilities,run,runs,runs/{id}}` endpoints + React AI Assistant UI.
+- **Deferred Intentionally to Later Phases:** Conversation/message history & `AsyncPostgresSaver` checkpoints (Phase 6), RAG Q&A (Phase 4), business action tools (Phase 5), Langfuse & Ragas (Phase 9).
 
 ---
 
