@@ -11,7 +11,7 @@ import type {
   RetrievalMode,
   RetrievalResultItem,
 } from '../../types/document'
-import { extractApiErrorMessage } from '../../utils/errors'
+import { extractApiErrorInfo, extractApiErrorMessage } from '../../utils/errors'
 
 const ALLOWED_EXTENSIONS = new Set(['pdf', 'docx', 'csv', 'txt'])
 const MAX_CLIENT_BYTES = 10 * 1024 * 1024
@@ -122,9 +122,17 @@ export function KnowledgeBasePage() {
       if (fileInputRef.current) fileInputRef.current.value = ''
       await loadDocuments(false)
     } catch (err) {
-      const message = extractApiErrorMessage(err, 'Document upload failed')
-      setUploadError(message)
-      showToast(message, 'error')
+      const info = extractApiErrorInfo(err, 'Document upload failed')
+      if (info.category === 'timeout') {
+        void loadDocuments(false)
+        const timeoutMsg =
+          'Upload response timed out. Refreshing your document list to check whether the server already queued it.'
+        setUploadError(timeoutMsg)
+        showToast(timeoutMsg, 'error')
+      } else {
+        setUploadError(info.message)
+        showToast(info.message, 'error')
+      }
     } finally {
       setIsUploading(false)
     }
@@ -311,7 +319,9 @@ export function KnowledgeBasePage() {
                         <Button
                           variant="secondary"
                           disabled={
-                            busyDocId === doc.id || doc.processing_status === 'processing'
+                            busyDocId === doc.id ||
+                            doc.processing_status === 'queued' ||
+                            doc.processing_status === 'processing'
                           }
                           onClick={() => void handleReprocess(doc.id)}
                           aria-label={`Reprocess ${doc.sanitized_filename}`}

@@ -20,7 +20,11 @@ from pydantic import SecretStr
 from tests.conftest import get_test_settings
 
 
-def _configure_settings(client: AsyncClient) -> None:
+def _configure_settings(
+    client: AsyncClient,
+    *,
+    block_injection: bool = True,
+) -> None:
     base = get_test_settings().model_dump()
     base.update(
         {
@@ -29,6 +33,7 @@ def _configure_settings(client: AsyncClient) -> None:
             "agent_max_steps": 6,
             "agent_max_tool_calls": 2,
             "agent_max_input_chars": 250,
+            "guardrails_block_prompt_injection": block_injection,
         }
     )
     test_settings = Settings(**base)
@@ -49,7 +54,9 @@ async def _signup_user(client: AsyncClient, email: str) -> str:
 
 @pytest.mark.asyncio
 async def test_unauthenticated_agent_endpoints_rejected(client: AsyncClient) -> None:
-    _configure_settings(client)
+    # Disable input-level injection short-circuit in this test to verify the second defense layer:
+    # ToolRegistry blocking unauthorized/invalid tool calls emitted by a compromised model.
+    _configure_settings(client, block_injection=False)
     assert (await client.get("/api/v1/agents/capabilities")).status_code == 401
     assert (await client.post("/api/v1/agents/run", json={"message": "hi"})).status_code == 401
     assert (await client.get("/api/v1/agents/runs")).status_code == 401
@@ -60,7 +67,9 @@ async def test_cross_user_agent_run_isolation_enforced(
     client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _configure_settings(client)
+    # Disable input-level injection short-circuit in this test to verify the second defense layer:
+    # ToolRegistry blocking unauthorized/invalid tool calls emitted by a compromised model.
+    _configure_settings(client, block_injection=False)
     token_a = await _signup_user(client, "usera@company.com")
     token_b = await _signup_user(client, "userb@company.com")
 
@@ -117,7 +126,9 @@ async def test_cross_user_agent_run_isolation_enforced(
 
 @pytest.mark.asyncio
 async def test_client_cannot_spoof_identity_or_role_in_request_body(client: AsyncClient) -> None:
-    _configure_settings(client)
+    # Disable input-level injection short-circuit in this test to verify the second defense layer:
+    # ToolRegistry blocking unauthorized/invalid tool calls emitted by a compromised model.
+    _configure_settings(client, block_injection=False)
     token = await _signup_user(client, "spoof@company.com")
 
     res = await client.post(
@@ -133,7 +144,9 @@ async def test_unauthorized_tool_and_code_execution_attempts_blocked(
     client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _configure_settings(client)
+    # Disable input-level injection short-circuit in this test to verify the second defense layer:
+    # ToolRegistry blocking unauthorized/invalid tool calls emitted by a compromised model.
+    _configure_settings(client, block_injection=False)
     token = await _signup_user(client, "promptinj@company.com")
 
     monkeypatch.setattr(
@@ -212,7 +225,9 @@ async def test_sensitive_provider_errors_never_leak_secrets(
     client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _configure_settings(client)
+    # Disable input-level injection short-circuit in this test to verify the second defense layer:
+    # ToolRegistry blocking unauthorized/invalid tool calls emitted by a compromised model.
+    _configure_settings(client, block_injection=False)
     token = await _signup_user(client, "errcheck@company.com")
 
     async def raise_auth_err(*_args: object, **_kwargs: object) -> StructuredCompletionResult:

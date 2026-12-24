@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import secrets
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -10,13 +11,30 @@ from datetime import UTC, datetime, timedelta
 import jwt
 from jwt import InvalidTokenError
 from pwdlib import PasswordHash
+from pwdlib.hashers.argon2 import Argon2Hasher
 
 from app.core.config import Settings
 from app.core.exceptions import AuthenticationError
 
-_password_hasher = PasswordHash.recommended()
-# Precomputed dummy Argon2id hash used to equalize login timing when an email does not exist.
-_DUMMY_PASSWORD_HASH = _password_hasher.hash("dummy-timing-equalization-password-000")
+# OWASP baseline Argon2id configuration balances memory-hard security with predictable
+# latency (~50-80ms vs ~1-14s) in container/WSL2 environments.
+_password_hasher = PasswordHash(
+    (Argon2Hasher(time_cost=2, memory_cost=19456, parallelism=1),)
+)
+_DUMMY_HASH_LOCK = threading.Lock()
+_DUMMY_PASSWORD_HASH: str | None = None
+
+
+def _get_dummy_password_hash() -> str:
+    """Lazily compute the dummy Argon2id hash once to avoid import-time CPU/memory spikes."""
+    global _DUMMY_PASSWORD_HASH
+    if _DUMMY_PASSWORD_HASH is None:
+        with _DUMMY_HASH_LOCK:
+            if _DUMMY_PASSWORD_HASH is None:
+                _DUMMY_PASSWORD_HASH = _password_hasher.hash(
+                    "dummy-timing-equalization-password-000"
+                )
+    return _DUMMY_PASSWORD_HASH
 
 
 @dataclass(frozen=True)
@@ -39,9 +57,17 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     return _password_hasher.verify(plain_password, hashed_password)
 
 
+def verify_password_and_update(
+    plain_password: str,
+    hashed_password: str,
+) -> tuple[bool, str | None]:
+    """Verify plaintext password and return an upgraded hash if parameters changed."""
+    return _password_hasher.verify_and_update(plain_password, hashed_password)
+
+
 def verify_dummy_password(plain_password: str) -> None:
     """Execute a dummy password check to mitigate user enumeration timing leaks."""
-    _password_hasher.verify(plain_password, _DUMMY_PASSWORD_HASH)
+    _password_hasher.verify(plain_password, _get_dummy_password_hash())
 
 
 def create_access_token(

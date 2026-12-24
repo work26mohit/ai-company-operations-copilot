@@ -25,6 +25,7 @@ class Settings(BaseSettings):
 
     database_url: str = Field(..., min_length=10)
     redis_url: str = Field(..., min_length=6)
+    redis_key_prefix: str = ""
 
     jwt_secret_key: SecretStr = Field(...)
     jwt_algorithm: Literal["HS256"] = "HS256"
@@ -79,9 +80,21 @@ class Settings(BaseSettings):
     retrieval_default_top_k: int = Field(default=5, ge=1, le=50)
     retrieval_max_top_k: int = Field(default=20, ge=1, le=50)
     rrf_k: int = Field(default=60, ge=1, le=200)
+    faiss_num_threads: int = Field(default=1, ge=1, le=16)
+    retrieval_index_cache_max_entries: int = Field(default=16, ge=0, le=128)
+
+    db_pool_size: int = Field(default=5, ge=1, le=20)
+    db_max_overflow: int = Field(default=5, ge=0, le=20)
+    checkpoint_pool_min_size: int = Field(default=1, ge=1, le=8)
+    checkpoint_pool_max_size: int = Field(default=4, ge=1, le=16)
+    worker_db_pool_size: int = Field(default=2, ge=1, le=10)
+    worker_db_max_overflow: int = Field(default=2, ge=0, le=10)
 
     celery_broker_url: str | None = None
     celery_result_backend: str | None = None
+    celery_worker_concurrency: int = Field(default=1, ge=1, le=8)
+    celery_worker_prefetch_multiplier: int = Field(default=1, ge=1, le=8)
+    celery_worker_max_tasks_per_child: int = Field(default=25, ge=1, le=1000)
 
     # Phase 3: LiteLLM gateway, LangChain, and LangGraph foundation
     groq_api_key: SecretStr | None = None
@@ -96,14 +109,120 @@ class Settings(BaseSettings):
     )
     llm_temperature: float = Field(default=0.2, ge=0.0, le=1.0)
     llm_max_output_tokens: int = Field(default=1024, ge=64, le=8192)
-    llm_request_timeout_seconds: int = Field(default=45, ge=5, le=180)
-    llm_max_retries: int = Field(default=2, ge=0, le=5)
+    llm_request_timeout_seconds: int = Field(default=15, ge=5, le=180)
+    llm_max_retries: int = Field(default=1, ge=0, le=5)
     llm_fallback_enabled: bool = True
+    llm_prewarm_on_startup: bool = True
 
-    agent_max_steps: int = Field(default=10, ge=3, le=30)
-    agent_max_tool_calls: int = Field(default=4, ge=0, le=12)
+    agent_max_steps: int = Field(default=14, ge=3, le=30)
+    agent_max_tool_calls: int = Field(default=6, ge=0, le=12)
+    agent_max_tool_result_chars: int = Field(default=8000, ge=500, le=32000)
     agent_max_execution_seconds: int = Field(default=60, ge=5, le=300)
     agent_max_input_chars: int = Field(default=4000, ge=100, le=20000)
+    agent_max_concurrent_runs: int = Field(default=4, ge=1, le=32)
+
+    # Phase 4: Knowledge Assistant (Agentic RAG)
+    knowledge_retrieval_top_k: int = Field(default=5, ge=1, le=20)
+    knowledge_max_context_chars: int = Field(default=16000, ge=1000, le=50000)
+    knowledge_max_query_rewrites: int = Field(default=1, ge=0, le=2)
+    knowledge_max_answer_tokens: int = Field(default=1024, ge=128, le=4096)
+    knowledge_retrieval_mode: Literal["hybrid", "vector", "keyword"] = "hybrid"
+
+    # Phase 5: Business Operations Agent (Read-Only Tools & Refund Policy)
+    business_refund_window_days: int = Field(default=30, ge=1, le=365)
+
+    # Phase 6: Persistent Conversations, Context Bounds & Human Approvals
+    conversation_max_context_messages: int = Field(default=12, ge=2, le=50)
+    conversation_max_context_chars: int = Field(default=24000, ge=2000, le=100000)
+    conversation_max_message_chars: int = Field(default=4000, ge=200, le=20000)
+    approval_expiration_hours: int = Field(default=24, ge=1, le=168)
+
+    # Phase 7: Multi-Step Research Agent & Tavily Web Search
+    tavily_api_key: SecretStr | None = None
+    research_enabled: bool = True
+    research_search_depth: Literal["basic"] = "basic"
+    research_max_search_calls: int = Field(default=4, ge=1, le=10)
+    research_max_iterations: int = Field(default=2, ge=1, le=4)
+    research_max_queries_per_iteration: int = Field(default=2, ge=1, le=4)
+    research_max_results_per_search: int = Field(default=5, ge=1, le=10)
+    research_max_concurrent_searches: int = Field(default=2, ge=1, le=4)
+    research_global_max_concurrent_searches: int = Field(default=4, ge=1, le=12)
+    research_search_timeout_seconds: int = Field(default=8, ge=2, le=30)
+    research_max_search_retries: int = Field(default=1, ge=0, le=3)
+    research_max_sources: int = Field(default=12, ge=1, le=30)
+    research_max_source_content_chars: int = Field(default=2000, ge=300, le=6000)
+    research_max_context_chars: int = Field(default=24000, ge=2000, le=60000)
+    research_max_report_tokens: int = Field(default=4096, ge=500, le=8192)
+    research_max_execution_seconds: int = Field(default=120, ge=15, le=300)
+    research_user_max_searches_per_hour: int = Field(default=40, ge=1, le=500)
+    research_global_daily_search_budget: int = Field(default=250, ge=1, le=5000)
+    research_global_monthly_search_budget: int = Field(default=1000, ge=1, le=100000)
+
+    # Phase 8: Security Guardrails, Rate Limiting & Runtime Reliability
+    max_request_body_bytes: int = Field(default=1_048_576, ge=4096, le=20_971_520)
+    guardrails_block_prompt_injection: bool = True
+    guardrails_block_input_secrets: bool = True
+    guardrails_minimize_external_llm_context: bool = True
+    enable_pii_redaction: bool = True
+    guardrails_redact_output_pii: bool = False
+    rate_limit_enabled: bool = True
+    rate_limit_fail_closed: bool = True
+    rate_limit_window_seconds: int = Field(default=60, ge=10, le=3600)
+    rate_limit_login_per_window: int = Field(default=20, ge=1, le=500)
+    rate_limit_register_per_window: int = Field(default=15, ge=1, le=500)
+    rate_limit_refresh_per_window: int = Field(default=30, ge=1, le=500)
+    rate_limit_agent_per_window: int = Field(default=30, ge=1, le=500)
+    rate_limit_research_per_window: int = Field(default=15, ge=1, le=200)
+    rate_limit_upload_per_window: int = Field(default=20, ge=1, le=200)
+    rate_limit_approval_per_window: int = Field(default=30, ge=1, le=200)
+    rate_limit_eval_per_window: int = Field(default=30, ge=1, le=200)
+    trust_proxy_headers: bool = False
+    trusted_proxy_ips: list[str] = Field(default_factory=lambda: ["127.0.0.1", "::1"])
+    checkpoint_acquire_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
+    redis_operation_timeout_seconds: float = Field(default=3.0, ge=0.5, le=15.0)
+    ai_readiness_wait_seconds: float = Field(default=2.0, ge=0.0, le=15.0)
+
+    # Phase 9 Stage 1: Observability & optional Langfuse adapter (disabled by default)
+    observability_enabled: bool = True
+    observability_max_buffer_events: int = Field(default=500, ge=50, le=10000)
+    observability_max_payload_chars: int = Field(default=2048, ge=256, le=16384)
+    langfuse_enabled: bool = False
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_host: str = "https://cloud.langfuse.com"
+    langfuse_sample_rate: float = Field(default=1.0, ge=0.0, le=1.0)
+    langfuse_include_text_payloads: bool = False
+    langfuse_timeout_seconds: float = Field(default=3.0, ge=0.5, le=15.0)
+    langfuse_max_queue_size: int = Field(default=256, ge=16, le=4096)
+    langfuse_flush_interval_seconds: float = Field(default=2.0, ge=0.2, le=30.0)
+
+    # Phase 9 Stage 3A/3B: Durable Telemetry Persistence & Evaluation Execution
+    telemetry_persistence_enabled: bool = False
+    telemetry_max_queue_size: int = Field(default=1000, ge=50, le=10000)
+    telemetry_flush_interval_seconds: float = Field(default=1.0, ge=0.1, le=30.0)
+    telemetry_flush_batch_size: int = Field(default=100, ge=10, le=1000)
+    eval_max_concurrent_runs: int = Field(default=2, ge=1, le=8)
+    eval_execution_timeout_seconds: float = Field(default=60.0, ge=5.0, le=600.0)
+    eval_lease_seconds: int = Field(default=30, ge=10, le=300)
+    eval_heartbeat_interval_seconds: float = Field(default=10.0, ge=2.0, le=60.0)
+
+    @field_validator("trusted_proxy_ips", mode="before")
+    @classmethod
+    def parse_trusted_proxies(cls, value: Any) -> list[str]:
+        """Accept JSON array or comma-separated IP/CIDR list."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, list):
+                    raise ValueError("TRUSTED_PROXY_IPS JSON must be a list")
+                return [str(item).strip() for item in parsed if str(item).strip()]
+            return [item.strip() for item in stripped.split(",") if item.strip()]
+        if isinstance(value, list):
+            return [str(item).strip() for item in value if str(item).strip()]
+        raise ValueError("Invalid TRUSTED_PROXY_IPS format")
 
     @field_validator("backend_cors_origins", mode="before")
     @classmethod
@@ -153,6 +272,11 @@ class Settings(BaseSettings):
     def sync_database_url(self) -> str:
         """Return PostgreSQL URL for synchronous Alembic migrations and Celery worker."""
         return self.database_url
+
+    @property
+    def checkpoint_database_url(self) -> str:
+        """Return standard libpq PostgreSQL URI for LangGraph AsyncPostgresSaver."""
+        return self.database_url.replace("postgresql+psycopg://", "postgresql://", 1)
 
     @property
     def effective_celery_broker_url(self) -> str:

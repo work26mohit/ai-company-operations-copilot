@@ -20,9 +20,7 @@ class RefreshToken(Base):
     """Hashed refresh token record bound to a user account."""
 
     __tablename__ = "refresh_tokens"
-    __table_args__ = (
-        Index("ix_refresh_tokens_user_revoked", "user_id", "revoked_at"),
-    )
+    __table_args__ = (Index("ix_refresh_tokens_user_revoked", "user_id", "revoked_at"),)
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

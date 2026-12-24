@@ -117,6 +117,4 @@ async def test_user_isolation_across_documents_and_all_retrieval_modes(
             json={"query": "confidential executive merger policy", "mode": mode, "top_k": 10},
         )
         assert bob_unfiltered.status_code == 200
-        assert all(
-            item["document_id"] != doc_a_id for item in bob_unfiltered.json()["results"]
-        )
+        assert all(item["document_id"] != doc_a_id for item in bob_unfiltered.json()["results"])

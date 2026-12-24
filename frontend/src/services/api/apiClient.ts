@@ -30,6 +30,30 @@ export function registerUnauthorizedHandler(handler: () => void): void {
 
 const AUTH_NO_RETRY_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout']
 
+async function _executeRefreshRequest(): Promise<AuthResponse | null> {
+  try {
+    const csrfToken = getCookie(CSRF_COOKIE_NAME)
+    if (!csrfToken) {
+      clearAccessToken()
+      return null
+    }
+    const response = await apiClient.post<AuthResponse>(
+      '/auth/refresh',
+      {},
+      {
+        headers: {
+          'X-CSRF-Token': csrfToken,
+        },
+      },
+    )
+    setAccessToken(response.data.access_token)
+    return response.data
+  } catch {
+    clearAccessToken()
+    return null
+  }
+}
+
 export async function performSingleFlightRefresh(): Promise<AuthResponse | null> {
   if (activeRefreshPromise) {
     return activeRefreshPromise
@@ -37,25 +61,11 @@ export async function performSingleFlightRefresh(): Promise<AuthResponse | null>
 
   activeRefreshPromise = (async () => {
     try {
-      const csrfToken = getCookie(CSRF_COOKIE_NAME)
-      if (!csrfToken) {
-        clearAccessToken()
-        return null
+      const webLocks = typeof navigator !== 'undefined' ? navigator.locks : undefined
+      if (webLocks && typeof webLocks.request === 'function') {
+        return await webLocks.request('copilot_auth_refresh', async () => _executeRefreshRequest())
       }
-      const response = await apiClient.post<AuthResponse>(
-        '/auth/refresh',
-        {},
-        {
-          headers: {
-            'X-CSRF-Token': csrfToken,
-          },
-        },
-      )
-      setAccessToken(response.data.access_token)
-      return response.data
-    } catch {
-      clearAccessToken()
-      return null
+      return await _executeRefreshRequest()
     } finally {
       activeRefreshPromise = null
     }
@@ -71,7 +81,9 @@ apiClient.interceptors.request.use((config) => {
   }
 
   const url = config.url ?? ''
-  if (url.includes('/auth/refresh') || url.includes('/auth/logout')) {
+  const method = (config.method ?? 'get').toLowerCase()
+  const isMutating = method === 'post' || method === 'put' || method === 'patch' || method === 'delete'
+  if (url.includes('/auth/refresh') || url.includes('/auth/logout') || isMutating) {
     const csrfToken = getCookie(CSRF_COOKIE_NAME)
     if (csrfToken) {
       config.headers['X-CSRF-Token'] = csrfToken

@@ -1,3 +1,4 @@
+import { AxiosError, AxiosHeaders } from 'axios'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
@@ -148,5 +149,54 @@ describe('Knowledge Base Page & Hybrid Retrieval UI', () => {
     await waitFor(() => {
       expect(mockedDocs.deleteDocument).toHaveBeenCalledWith(SAMPLE_DOC.id)
     })
+  })
+
+  it('disables reprocess while queued and refreshes documents after an upload timeout', async () => {
+    const user = userEvent.setup()
+    const queuedDoc: DocumentItem = {
+      ...SAMPLE_DOC,
+      processing_status: 'queued',
+      chunk_count: 0,
+      embedding_model: null,
+      embedding_dimension: null,
+      processed_at: null,
+    }
+    mockedDocs.listDocuments
+      .mockResolvedValueOnce({ items: [], total: 0 })
+      .mockResolvedValueOnce({ items: [queuedDoc], total: 1 })
+
+    const timeoutErr = new AxiosError(
+      'timeout of 60000ms exceeded',
+      'ECONNABORTED',
+      { headers: new AxiosHeaders() },
+    )
+    mockedDocs.uploadDocument.mockRejectedValueOnce(timeoutErr)
+
+    render(
+      <MemoryRouter initialEntries={['/knowledge']}>
+        <App />
+      </MemoryRouter>,
+    )
+
+    expect(await screen.findByText(/no documents uploaded yet/i)).toBeInTheDocument()
+
+    const fileInput = screen.getByLabelText(/choose knowledge file/i) as HTMLInputElement
+    const validFile = new File(['Queued policy details'], 'ops_handbook.txt', {
+      type: 'text/plain',
+    })
+    await user.upload(fileInput, validFile)
+    await user.click(screen.getByRole('button', { name: /upload & index/i }))
+
+    await waitFor(() => {
+      expect(mockedDocs.listDocuments).toHaveBeenCalledTimes(2)
+    })
+    expect(
+      (await screen.findAllByText(/upload response timed out\. refreshing your document list/i)).length,
+    ).toBeGreaterThanOrEqual(1)
+
+    const reprocessButton = await screen.findByRole('button', {
+      name: /reprocess ops_handbook\.txt/i,
+    })
+    expect(reprocessButton).toBeDisabled()
   })
 })

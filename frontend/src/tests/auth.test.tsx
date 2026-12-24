@@ -103,9 +103,10 @@ describe('Frontend Authentication & Protected Routes', () => {
     expect(getAccessToken()).toBe('in-memory-jwt-token')
     expect(window.localStorage.length).toBe(0)
 
-    // Future navigation items render disabled without fake active routes.
-    const opsAgentItem = screen.getByText('Operations Agent').closest('[aria-disabled="true"]')
-    expect(opsAgentItem).toBeInTheDocument()
+    // Research Agent is active; admin-only Evaluation nav item is hidden from employee accounts.
+    const researchLinks = screen.getAllByRole('link', { name: /Research Agent/i })
+    expect(researchLinks.some((el) => el.getAttribute('href') === '/research')).toBe(true)
+    expect(screen.queryByText('Evaluation')).not.toBeInTheDocument()
 
     // Logout clears state and returns to /login.
     await user.click(screen.getByRole('button', { name: /logout/i }))

@@ -32,3 +32,15 @@ class HealthResponse(BaseModel):
     status: Literal["healthy", "unhealthy"]
     environment: str
     dependencies: DependencyHealth
+
+
+class ReadinessResponse(BaseModel):
+    """AI runtime readiness status decoupled from ASGI liveness and external calls."""
+
+    status: Literal["initializing", "ready", "degraded", "unavailable"]
+    litellm_loaded: bool
+    primary_configured: bool
+    fallback_configured: bool
+    research_configured: bool
+    last_error_category: str | None = None
+    updated_at: str | None = None

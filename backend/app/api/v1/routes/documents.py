@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.dependencies.auth import require_employee_or_admin
+from app.dependencies.security import enforce_user_rate_limit
 from app.models.user import User
 from app.schemas.common import MessageResponse
 from app.schemas.document import DocumentListResponse, DocumentRead, DocumentUploadResponse
@@ -24,7 +25,9 @@ router = APIRouter(prefix="/documents", tags=["documents"])
 )
 async def upload_document(
     file: UploadFile = File(...),
-    current_user: User = Depends(require_employee_or_admin),
+    current_user: User = Depends(
+        enforce_user_rate_limit("document_upload", lambda s: s.rate_limit_upload_per_window)
+    ),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> DocumentUploadResponse:

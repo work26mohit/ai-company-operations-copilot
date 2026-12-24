@@ -42,6 +42,16 @@ export interface HealthResponse {
   }
 }
 
+export interface ReadinessResponse {
+  status: 'initializing' | 'ready' | 'degraded' | 'unavailable'
+  litellm_loaded: boolean
+  primary_configured: boolean
+  fallback_configured: boolean
+  research_configured: boolean
+  last_error_category: string | null
+  updated_at: string | null
+}
+
 export interface ApiErrorPayload {
   detail?: string
   code?: string

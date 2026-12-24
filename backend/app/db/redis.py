@@ -7,13 +7,15 @@ from fastapi import Request
 class RedisManager:
     """Manages an async Redis client connection pool."""
 
-    def __init__(self, redis_url: str) -> None:
+    def __init__(self, redis_url: str, *, timeout_seconds: float = 2.0) -> None:
+        bounded_timeout = max(0.5, float(timeout_seconds))
         self._client: redis.Redis = redis.from_url(
             redis_url,
             encoding="utf-8",
             decode_responses=True,
-            socket_connect_timeout=2,
-            socket_timeout=2,
+            socket_connect_timeout=bounded_timeout,
+            socket_timeout=bounded_timeout,
+            health_check_interval=30,
         )
 
     @property

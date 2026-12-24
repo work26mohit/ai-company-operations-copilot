@@ -176,8 +176,10 @@ async def test_document_upload_ingestion_hybrid_search_and_delete_lifecycle(
     ).scalar_one_or_none()
     assert remaining_docs is None
     remaining_chunks = (
-        await db_session.execute(select(DocumentChunk).where(DocumentChunk.document_id == doc_id))
-    ).scalars().all()
+        (await db_session.execute(select(DocumentChunk).where(DocumentChunk.document_id == doc_id)))
+        .scalars()
+        .all()
+    )
     assert remaining_chunks == []
 
     post_del_search = await client.post(
@@ -223,8 +225,10 @@ async def test_deleted_document_mid_processing_leaves_no_orphans(
     pipeline = _build_sync_pipeline(settings)
     assert pipeline.process_document(document_id=doc_id) is None
     chunks = (
-        await db_session.execute(select(DocumentChunk).where(DocumentChunk.document_id == doc_id))
-    ).scalars().all()
+        (await db_session.execute(select(DocumentChunk).where(DocumentChunk.document_id == doc_id)))
+        .scalars()
+        .all()
+    )
     assert chunks == []
 
 
@@ -295,9 +299,64 @@ async def test_atomic_claim_stale_recovery_and_rollback_compensation(
     ).scalar_one()
     assert refreshed_doc.processing_status == DocumentProcessingStatus.FAILED
     chunks = (
-        await db_session.execute(select(DocumentChunk).where(DocumentChunk.document_id == doc_id))
-    ).scalars().all()
+        (await db_session.execute(select(DocumentChunk).where(DocumentChunk.document_id == doc_id)))
+        .scalars()
+        .all()
+    )
     assert chunks == []
     faiss_store = FaissIndexStore(base_dir=tmp_path, redis_url=None)
     meta = faiss_store.read_metadata(refreshed_doc.owner_user_id)
     assert meta is None or meta["vector_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_reprocess_rejects_active_queued_document_and_recovers_stale_queued(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    settings = get_test_settings().model_copy(
+        update={
+            "data_dir": str(tmp_path),
+            "embedding_dimension": 4,
+            "stale_processing_timeout_minutes": 10,
+        }
+    )
+    from app.core.config import get_settings
+
+    client._transport.app.dependency_overrides[get_settings] = lambda: settings  # type: ignore[attr-defined]
+    enqueued_calls: list[tuple[uuid.UUID, bool]] = []
+    monkeypatch.setattr(
+        "app.services.document_service.default_enqueue_ingestion",
+        lambda doc_id, force=False: enqueued_calls.append((doc_id, force)),
+    )
+
+    token, _ = await _register_and_login(client, "queued-guard@company.com")
+    auth_headers = {"Authorization": f"Bearer {token}"}
+
+    upload_res = await client.post(
+        "/api/v1/documents/upload",
+        headers=auth_headers,
+        files={"file": ("queued.txt", b"Prevent duplicate queued task dispatch.", "text/plain")},
+    )
+    assert upload_res.status_code == 202
+    doc_id = uuid.UUID(upload_res.json()["document"]["id"])
+    assert len(enqueued_calls) == 1
+
+    # Freshly queued document must reject duplicate reprocess requests with 409 Conflict.
+    dup_reproc = await client.post(f"/api/v1/documents/{doc_id}/reprocess", headers=auth_headers)
+    assert dup_reproc.status_code == 409
+    assert len(enqueued_calls) == 1
+
+    # Stale queued document (>10 min old) can still be recovered via reprocess.
+    doc_row = (await db_session.execute(select(Document).where(Document.id == doc_id))).scalar_one()
+    doc_row.updated_at = datetime.now(UTC) - timedelta(minutes=20)
+    await db_session.commit()
+
+    stale_reproc = await client.post(f"/api/v1/documents/{doc_id}/reprocess", headers=auth_headers)
+    assert stale_reproc.status_code == 202
+    assert len(enqueued_calls) == 2
+    assert enqueued_calls[1] == (doc_id, True)

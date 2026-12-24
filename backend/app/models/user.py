@@ -15,6 +15,7 @@ from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.models.agent_run import AgentRun
+    from app.models.conversation import Conversation
     from app.models.document import Document
     from app.models.refresh_token import RefreshToken
 
@@ -30,9 +31,7 @@ class User(Base):
     """Application user account."""
 
     __tablename__ = "users"
-    __table_args__ = (
-        CheckConstraint("role IN ('admin', 'employee')", name="user_role_valid"),
-    )
+    __table_args__ = (CheckConstraint("role IN ('admin', 'employee')", name="user_role_valid"),)
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -75,6 +74,10 @@ class User(Base):
         cascade="all, delete-orphan",
     )
     agent_runs: Mapped[list[AgentRun]] = relationship(
+        back_populates="owner",
+        cascade="all, delete-orphan",
+    )
+    conversations: Mapped[list[Conversation]] = relationship(
         back_populates="owner",
         cascade="all, delete-orphan",
     )

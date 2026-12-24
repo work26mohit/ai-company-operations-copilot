@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import {
-  Activity,
   Bot,
   CheckSquare,
   Database,
@@ -27,18 +26,18 @@ interface NavItem {
   icon: LucideIcon
   disabled?: boolean
   plannedPhase?: string
+  adminOnly?: boolean
 }
 
 const NAV_ITEMS: NavItem[] = [
   { label: 'Overview', to: '/dashboard', icon: LayoutDashboard },
   { label: 'AI Assistant', to: '/assistant', icon: Bot },
+  { label: 'Conversations', to: '/conversations', icon: MessageSquare },
+  { label: 'Approvals', to: '/approvals', icon: CheckSquare },
   { label: 'Knowledge Base', to: '/knowledge', icon: Database },
-  { label: 'Operations Agent', icon: Wrench, disabled: true, plannedPhase: 'Phase 5' },
-  { label: 'Research Agent', icon: SearchCheck, disabled: true, plannedPhase: 'Phase 7' },
-  { label: 'Conversations', icon: MessageSquare, disabled: true, plannedPhase: 'Phase 3' },
-  { label: 'Agent Activity', icon: Activity, disabled: true, plannedPhase: 'Phase 5' },
-  { label: 'Approvals', icon: CheckSquare, disabled: true, plannedPhase: 'Phase 6' },
-  { label: 'Evaluation', icon: FlaskConical, disabled: true, plannedPhase: 'Phase 9' },
+  { label: 'Operations Data', to: '/operations', icon: Wrench },
+  { label: 'Research Agent', to: '/research', icon: SearchCheck },
+  { label: 'Evaluation', to: '/evaluations', icon: FlaskConical, adminOnly: true },
   { label: 'Settings', to: '/profile', icon: Settings },
 ]
 
@@ -83,7 +82,7 @@ export function DashboardLayout() {
       </div>
 
       <nav aria-label="Primary navigation" className="flex-1 space-y-1 overflow-y-auto px-3 py-4">
-        {NAV_ITEMS.map((item) => {
+        {NAV_ITEMS.filter((item) => !item.adminOnly || user?.role === 'admin').map((item) => {
           const Icon = item.icon
           if (item.disabled || !item.to) {
             return (

@@ -153,20 +153,24 @@ Executes user-isolated semantic (`vector`), keyword (`keyword`), or Reciprocal R
 
 ---
 
-## 4. Implemented Agent Foundation Endpoints (Phase 3)
+## 4. Implemented Agent, Knowledge & Operations Endpoints (Phases 3–5)
 
-All endpoints below require `Authorization: Bearer <access_token>` and enforce `owner_user_id == current_user.id`. Trusted user IDs and roles are injected strictly from the authenticated JWT session; client attempts to pass identity fields are rejected (`422`).
+All endpoints below require `Authorization: Bearer <access_token>` and enforce `owner_user_id == current_user.id` (or explicit `admin` read oversight on `/api/v1/operations/*` and Operations agent lookups). Trusted user IDs and roles are injected strictly from the authenticated JWT session; client attempts to pass identity fields are rejected (`422`).
 
 ### `GET /api/v1/agents/capabilities`
-Returns active Phase 3 models, fallback status, execution guardrails/limits, supported vs unavailable future intents, and registered demonstration tools permitted for the user's role. Never exposes API keys.
+Returns active Phase 6 models, fallback status, execution/memory/approval limits (`max_steps`, `max_tool_calls`, `max_tool_result_chars`, `knowledge_retrieval_top_k`, `knowledge_max_context_chars`, `conversation_max_context_messages`, `conversation_max_context_chars`, `approval_expiration_hours`), supported (`["general", "knowledge", "operations"]`) vs unavailable future intents (`["research"]`), and all 13 registered tools permitted for the user's role with `action_classification` (`read_only` or `approval_required`). Never exposes API keys.
 - **Responses:** `200 OK` (`AgentCapabilitiesResponse`), `401 Unauthorized`
 
 ### `POST /api/v1/agents/run`
-Executes the stateless Phase 3 LangGraph workflow (`validate_input -> classify_intent -> conditional route -> generate_response / execute_tools / handle_unavailable_intent -> format_final_response`) and records `AgentRun` + `ToolExecution` telemetry.
+Executes the durable LangGraph workflow (`AsyncPostgresSaver` when configured) across General Assistant + safe tools (Phase 3), Knowledge Assistant Agentic RAG with verified citations (Phase 4), Operations multi-tool lookups (Phase 5), and Persistent Conversations + HITL Approval Interrupts (Phase 6):
+- Request accepts optional `conversation_id` (`UUID | null`); rejects archived conversations (`400`) and busy or pending-approval threads (`409 Conflict`).
+- When an `approval_required` tool (`request_refund`, `create_support_ticket`) passes proposal validation, LangGraph persists `ApprovalRequest` (`pending`) and suspends at `await_human_approval` (`interrupt()`), returning `execution_status="awaiting_approval"`, `requires_approval=true`, and `pending_approval`.
+- Records safe non-sensitive `AgentRun` + `ToolExecution` telemetry without persisting hidden chain-of-thought or customer payment credentials.
 - **Request Body (`extra="forbid"`):**
   ```json
   {
-    "message": "What is 145 * 24?"
+    "message": "What is 145 * 24?",
+    "conversation_id": null
   }
   ```
 - **Responses:**
@@ -194,10 +198,34 @@ Executes the stateless Phase 3 LangGraph workflow (`validate_input -> classify_i
         "output_tokens": 42,
         "total_tokens": 222
       },
-      "duration_ms": 1240
+      "duration_ms": 1240,
+      "answer_status": null,
+      "citations": [],
+      "retrieval_mode": null,
+      "retrieved_chunk_count": null,
+      "retrieval_duration_ms": null,
+      "generation_duration_ms": null,
+      "operations_status": null,
+      "business_references": []
     }
     ```
-  - `400 Bad Request`: Empty message or exceeds `AGENT_MAX_INPUT_CHARS`
+  - **Knowledge Response Fields (populated when `detected_intent == "knowledge"`):**
+    - `answer_status`: `"answered"`, `"partial_answer"`, or `"insufficient_evidence"`
+    - `citations`: verified `CitationReference[]` (`evidence_id`, `document_id`, `document_name`, `chunk_id`, `chunk_index`, `page_number`, `retrieval_source`, `excerpt`) resolved exclusively from server-side retrieval + PostgreSQL ownership checks
+    - `retrieval_mode`: `"hybrid"` (or configured mode) / `"none"` when user has no accessible completed documents
+    - `retrieved_chunk_count`, `retrieval_duration_ms`, `generation_duration_ms`
+  - **Operations & Approval Response Fields (populated when `detected_intent == "operations"`):**
+    - `operations_status`: `"completed"`, `"partial"`, `"not_found"`, `"insufficient_info"`, `"read_only_refusal"`, `"pending_approval"`, `"approved_executed"`, `"rejected"`, `"cancelled"`, `"expired"`, or `"approval_failed"`
+    - `business_references`: server-verified `BusinessRecordReference[]` (`reference_id`, `record_type`, `status`, `summary`)
+    - `requires_approval`: `boolean`, plus `pending_approval` (`PendingApprovalSummary | null`) when paused at HITL checkpoint
+  - **Research Response Fields (populated when `detected_intent == "research"`):**
+    - `research_report_id`: `UUID | null` (persisted report ID when created or referenced)
+    - `research_status`: `"completed"`, `"partial"`, `"insufficient_evidence"`, or `"failed"`
+    - `research_report`: `ResearchReportOutput | null` (structured title, objective, executive summary, findings `[SRC-N]`, sections, comparison matrix, recommendations, limitations, unanswered questions, status)
+    - `research_sources`: deduplicated `NormalizedResearchSource[]` (`source_id`, `title`, `url`, `domain`, `source_type`, `excerpt`, `published_at?`, `score?`, `query_used`)
+    - `research_source_count`, `research_citation_count`, `research_search_attempt_count`, `research_iteration_count`, `research_duration_ms`, `estimated_search_credits`, `research_stages_completed`
+  - `400 Bad Request`: Empty/archived message or exceeds `AGENT_MAX_INPUT_CHARS`
+  - `409 Conflict`: Concurrent execution or pending approval already blocks the conversation thread
   - `422 Unprocessable Content`: Schema violation or forbidden extra fields (`user_id`, `role`, etc.)
   - `502 Bad Gateway`: Missing configured primary LLM provider, invalid structured output after bounded repair, workflow timeout, or upstream provider failure
 
@@ -212,9 +240,64 @@ Returns execution summary and child `tool_executions` for an owned `AgentRun`.
 
 ---
 
-## 5. Planned Future Endpoints (Not Yet Implemented)
+## 5. Read-Only Business Operations Explorer Endpoints (Phase 5)
 
-- **Phase 4:** Grounded Knowledge Assistant RAG Q&A integration
-- **Phase 5–6:** Operations Agent endpoints, `/conversations`, `/approvals` (HITL)
-- **Phase 7:** `/research`
+All routes enforce `Authorization: Bearer <access_token>` and `BusinessAccessScope` (`owner_user_id == current_user.id` for `employee`, full read oversight for `admin`). Pagination bounds: `limit` (1–50, default 20), `offset` (>= 0).
+
+- `GET /api/v1/operations/customers` -> `CustomerListResponse` (returns masked emails, zero raw sensitive fields)
+- `GET /api/v1/operations/orders` -> `OrderListResponse`
+- `GET /api/v1/operations/invoices` -> `InvoiceListResponse`
+- `GET /api/v1/operations/tickets` -> `SupportTicketListResponse` (sanitized untrusted summaries)
+
+---
+
+## 6. Persistent Conversations Endpoints (Phase 6 — Strict Owner Privacy)
+
+All routes enforce `owner_user_id == current_user.id` (no admin read bypass) and never expose internal `thread_id` or raw LangGraph checkpoints:
+
+- `GET /api/v1/conversations` (`include_archived`, `limit`, `offset`) -> `ConversationListResponse`
+- `POST /api/v1/conversations` (`title?`, CSRF check when cookie sent) -> `201 Created` (`ConversationRead`)
+- `GET /api/v1/conversations/{conversation_id}` (`limit`, `offset`) -> `ConversationDetailResponse` (`conversation`, chronological `messages`, and active `pending_approval`)
+- `PATCH /api/v1/conversations/{conversation_id}` (`title`) -> `ConversationRead`
+- `POST /api/v1/conversations/{conversation_id}/archive` -> `ConversationRead` (`409` if an active approval is pending)
+
+---
+
+## 7. Human-in-the-Loop Approval Endpoints (Phase 6)
+
+- `GET /api/v1/approvals` (`status?`, `limit`, `offset`) -> `ApprovalListResponse` (employees see own requests; admins view full queue)
+- `GET /api/v1/approvals/{approval_id}` -> `ApprovalDetailResponse` (`approval` + chronological `audit_logs`)
+- `POST /api/v1/approvals/{approval_id}/approve` (Admin only, `actor.id != owner_user_id`, optional `reason`) -> resumes LangGraph `Command(resume=...)`, executes transactional idempotent write, returns `ApprovalDecisionResponse`
+- `POST /api/v1/approvals/{approval_id}/reject` (Admin only, `actor.id != owner_user_id`, optional `reason`) -> resumes LangGraph cleanly without mutating business tables
+- `POST /api/v1/approvals/{approval_id}/cancel` (Requester owner only while `pending`) -> cancels and closes interrupted checkpoint cleanly
+- `POST /api/v1/approvals/{approval_id}/recover` (Admin only) -> idempotently reconciles interrupted `approved`/`executing` workflows using `source_approval_id` provenance
+
+---
+
+## 8. Multi-Step Research Report Endpoints (Phase 7 — Strict Owner Isolation)
+
+All routes enforce `Authorization: Bearer <access_token>` and `owner_user_id == current_user.id` without admin read bypass (`404 Not Found` on non-owned reports):
+
+- `GET /api/v1/research` (`limit`, `offset`) -> `ResearchReportListResponse` (paginated `ResearchReportSummary[]` ordered newest first + `total`)
+- `GET /api/v1/research/{report_id}` -> `ResearchReportDetailResponse` (full persisted structured `report` + ordered `sources`)
+- `GET /api/v1/research/{report_id}/sources` -> `ResearchSourceListResponse` (paginated/ordered normalized `sources` + `total`)
+
+---
+
+## 9. Security, Readiness & Reliability Controls (Phase 8)
+
+- `GET /api/v1/readiness` (Public safe summary) -> `ReadinessResponse` (`status`: `initializing | ready | degraded | unavailable`, `litellm_loaded`, `primary_configured`, `fallback_configured`, `research_configured`, `last_error_category`, `updated_at`) without exposing secrets; returns `503` when `status == "unavailable"`.
+- `GET /api/v1/security/summary` (Admin only; `403` for employees) -> `SecuritySummaryResponse` (`total_events_24h`, `blocked_requests_24h`, `rate_limit_events_24h`, `ai_runtime_status`, `category_counts`, `recent_events`).
+- `GET /api/v1/security/events` (`limit`, `offset`; Admin only; `403` for employees) -> `SecurityEventListResponse` (paginated sanitized `SecurityEventRead` items, zero raw prompts or PII).
+- **Standardized Security/Reliability Error Codes:**
+  - `400 guardrail_blocked | direct_prompt_injection_detected | input_secret_detected | repeated_token_attack_detected | sensitive_search_query`
+  - `413 payload_too_large` (enforced via `MAX_REQUEST_BODY_BYTES`, exempting streaming `/documents/upload` which enforces `MAX_UPLOAD_SIZE_MB`)
+  - `429 rate_limit_exceeded` (includes numeric `Retry-After` response header)
+  - `503 ai_runtime_initializing | security_control_unavailable | checkpoint_pool_timeout | checkpoint_storage_unavailable`
+  - `ApprovalDecisionResponse.execution_outcome = "pending_reconciliation"` when post-decision approval resumption times out safely, avoiding duplicate-mutation retries.
+
+---
+
+## 10. Planned Future Endpoints (Not Yet Implemented)
+
 - **Phase 9:** `/evaluations`

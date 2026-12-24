@@ -58,10 +58,12 @@ class IngestionPipelineService:
         self._faiss = faiss_store or FaissIndexStore(
             base_dir=settings.data_dir,
             redis_url=settings.redis_url,
+            redis_key_prefix=settings.redis_key_prefix,
         )
         self._bm25 = bm25_store or Bm25IndexStore(
             base_dir=settings.data_dir,
             redis_url=settings.redis_url,
+            redis_key_prefix=settings.redis_key_prefix,
         )
 
     def _get_embedder(self) -> EmbeddingProvider:
@@ -174,6 +176,7 @@ class IngestionPipelineService:
             namespace="user_index",
             owner_user_id=owner_user_id,
             redis_url=self._settings.redis_url,
+            key_prefix=self._settings.redis_key_prefix,
         ):
             with self._session_factory() as db:
                 doc = db.get(Document, document_id)
@@ -323,6 +326,7 @@ class IngestionPipelineService:
             namespace="user_index",
             owner_user_id=owner_user_id,
             redis_url=self._settings.redis_url,
+            key_prefix=self._settings.redis_key_prefix,
         ):
             with self._session_factory() as db:
                 active_processing = db.scalar(

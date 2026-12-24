@@ -7,6 +7,7 @@ from app.core.config import Settings, get_settings
 from app.core.security import generate_csrf_token
 from app.db.session import get_db
 from app.dependencies.auth import verify_csrf_for_cookie_auth
+from app.dependencies.security import enforce_public_rate_limit
 from app.schemas.auth import AuthResponse, LoginRequest, RegisterRequest
 from app.schemas.common import MessageResponse
 from app.schemas.user import UserRead
@@ -67,6 +68,9 @@ def _clear_auth_cookies(*, response: Response, settings: Settings) -> None:
     response_model=UserRead,
     status_code=status.HTTP_201_CREATED,
     summary="Register a new employee user account",
+    dependencies=[
+        Depends(enforce_public_rate_limit("register", lambda s: s.rate_limit_register_per_window))
+    ],
 )
 async def register(
     payload: RegisterRequest,
@@ -82,6 +86,9 @@ async def register(
     "/login",
     response_model=AuthResponse,
     summary="Authenticate user and issue access JWT + HttpOnly refresh cookie",
+    dependencies=[
+        Depends(enforce_public_rate_limit("login", lambda s: s.rate_limit_login_per_window))
+    ],
 )
 async def login(
     payload: LoginRequest,
@@ -99,7 +106,10 @@ async def login(
 @router.post(
     "/refresh",
     response_model=AuthResponse,
-    dependencies=[Depends(verify_csrf_for_cookie_auth)],
+    dependencies=[
+        Depends(enforce_public_rate_limit("refresh", lambda s: s.rate_limit_refresh_per_window)),
+        Depends(verify_csrf_for_cookie_auth),
+    ],
     summary="Rotate refresh token cookie and issue a fresh access JWT",
 )
 async def refresh(
@@ -111,7 +121,10 @@ async def refresh(
     """Validate CSRF + HttpOnly refresh cookie, rotate token, and return a new access token."""
     raw_refresh = request.cookies.get(settings.refresh_cookie_name)
     service = AuthService(db, settings)
-    auth_response, new_raw_refresh = await service.refresh_session(raw_refresh)
+    auth_response, new_raw_refresh = await service.refresh_session(
+        raw_refresh,
+        is_disconnected=request.is_disconnected,
+    )
     _set_auth_cookies(response=response, refresh_token=new_raw_refresh, settings=settings)
     return auth_response
 

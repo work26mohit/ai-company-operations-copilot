@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.models.document_chunk import DocumentChunk
+from app.observability import SpanKind, get_current_tracer
 from app.repositories.document_repository import DocumentRepository
 from app.retrieval.bm25_store import Bm25IndexStore
 from app.retrieval.embeddings import EmbeddingProvider, get_embedding_provider
@@ -87,10 +88,15 @@ class HybridRetrieverService:
         self._faiss = faiss_store or FaissIndexStore(
             base_dir=settings.data_dir,
             redis_url=settings.redis_url,
+            redis_key_prefix=settings.redis_key_prefix,
+            num_threads=settings.faiss_num_threads,
+            cache_maxsize=settings.retrieval_index_cache_max_entries,
         )
         self._bm25 = bm25_store or Bm25IndexStore(
             base_dir=settings.data_dir,
             redis_url=settings.redis_url,
+            redis_key_prefix=settings.redis_key_prefix,
+            cache_maxsize=settings.retrieval_index_cache_max_entries,
         )
         self._embedding_provider = embedding_provider
 
@@ -106,11 +112,51 @@ class HybridRetrieverService:
         request: RetrievalSearchRequest,
     ) -> RetrievalSearchResponse:
         """Execute semantic, keyword, or RRF hybrid retrieval strictly scoped to owner_user_id."""
+        from contextlib import nullcontext
+
+        tracer = get_current_tracer(self._settings)
         top_k = min(request.top_k, self._settings.retrieval_max_top_k)
+        span_ctx = (
+            tracer.start_span(
+                "retrieval.search",
+                kind=SpanKind.RETRIEVAL,
+                user_id=str(owner_user_id),
+                attributes={
+                    "mode": request.mode,
+                    "top_k": top_k,
+                    "document_filter_count": len(request.document_ids or []),
+                    "query_chars": len(request.query),
+                },
+            )
+            if tracer is not None
+            else nullcontext()
+        )
+        with span_ctx as span_scope:
+            response = await self._execute_search(
+                owner_user_id=owner_user_id,
+                request=request,
+                top_k=top_k,
+            )
+            if span_scope is not None:
+                span_scope.set_attribute("result_count", len(response.results))
+                span_scope.set_attribute(
+                    "distinct_documents",
+                    len({r.document_id for r in response.results}),
+                )
+            return response
+
+    async def _execute_search(
+        self,
+        *,
+        owner_user_id: uuid.UUID,
+        request: RetrievalSearchRequest,
+        top_k: int,
+    ) -> RetrievalSearchResponse:
         candidate_k = max(top_k * 4, 20) if request.document_ids else max(top_k * 3, 15)
 
         vector_hits_by_chunk: list[tuple[uuid.UUID, float]] = []
         keyword_hits_by_chunk: list[tuple[uuid.UUID, float]] = []
+        chunk_lookup: dict[uuid.UUID, tuple[DocumentChunk, str]] = {}
 
         if request.mode in ("hybrid", "vector"):
             embedder = self._get_embeddings()
@@ -131,9 +177,11 @@ class HybridRetrieverService:
                     faiss_ids=faiss_ids,
                     document_ids=request.document_ids,
                 )
-                id_to_chunk: dict[int, tuple[DocumentChunk, str]] = {
-                    chunk.faiss_vector_id: (chunk, filename) for chunk, filename in hydrated_vec
-                }
+                id_to_chunk: dict[int, tuple[DocumentChunk, str]] = {}
+                for chunk, filename in hydrated_vec:
+                    pair = (chunk, filename)
+                    id_to_chunk[chunk.faiss_vector_id] = pair
+                    chunk_lookup[chunk.id] = pair
                 for fid, score in faiss_hits:
                     matched = id_to_chunk.get(fid)
                     if matched is not None:
@@ -170,15 +218,15 @@ class HybridRetrieverService:
                 rrf_k=self._settings.rrf_k,
             )
 
-        candidate_ids = [cid for cid, _, _ in ranked_entries]
-        hydrated_rows = await self._repo.get_chunks_by_ids_for_owner(
-            owner_user_id=owner_user_id,
-            chunk_ids=candidate_ids,
-            document_ids=request.document_ids,
-        )
-        chunk_lookup: dict[uuid.UUID, tuple[DocumentChunk, str]] = {
-            chunk.id: (chunk, filename) for chunk, filename in hydrated_rows
-        }
+        missing_ids = [cid for cid, _, _ in ranked_entries if cid not in chunk_lookup]
+        if missing_ids:
+            hydrated_rows = await self._repo.get_chunks_by_ids_for_owner(
+                owner_user_id=owner_user_id,
+                chunk_ids=missing_ids,
+                document_ids=request.document_ids,
+            )
+            for chunk, filename in hydrated_rows:
+                chunk_lookup[chunk.id] = (chunk, filename)
 
         results: list[RetrievalResultItem] = []
         seen_docs: defaultdict[uuid.UUID, int] = defaultdict(int)

@@ -224,6 +224,60 @@ class DocumentRepository:
             await self._db.refresh(chunk)
         return created
 
+    async def get_knowledge_availability_for_owner(
+        self,
+        *,
+        owner_user_id: uuid.UUID,
+    ) -> tuple[int, int]:
+        """Return (completed_doc_count, active_processing_doc_count) for owner_user_id."""
+        completed_stmt = (
+            select(func.count())
+            .select_from(Document)
+            .where(
+                Document.owner_user_id == owner_user_id,
+                Document.processing_status == DocumentProcessingStatus.COMPLETED,
+            )
+        )
+        processing_stmt = (
+            select(func.count())
+            .select_from(Document)
+            .where(
+                Document.owner_user_id == owner_user_id,
+                Document.processing_status.in_(
+                    [
+                        DocumentProcessingStatus.UPLOADED,
+                        DocumentProcessingStatus.QUEUED,
+                        DocumentProcessingStatus.PROCESSING,
+                    ]
+                ),
+            )
+        )
+        completed_count = int((await self._db.execute(completed_stmt)).scalar_one())
+        processing_count = int((await self._db.execute(processing_stmt)).scalar_one())
+        return completed_count, processing_count
+
+    async def verify_available_chunks_for_owner(
+        self,
+        *,
+        owner_user_id: uuid.UUID,
+        chunk_ids: Sequence[uuid.UUID],
+    ) -> set[uuid.UUID]:
+        """Re-verify cited chunk IDs still belong to completed owned documents."""
+        if not chunk_ids:
+            return set()
+        stmt = (
+            select(DocumentChunk.id)
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .where(
+                DocumentChunk.owner_user_id == owner_user_id,
+                Document.owner_user_id == owner_user_id,
+                Document.processing_status == DocumentProcessingStatus.COMPLETED,
+                DocumentChunk.id.in_(list(chunk_ids)),
+            )
+        )
+        rows = (await self._db.execute(stmt)).scalars().all()
+        return set(rows)
+
     async def delete_document(self, document: Document) -> None:
         """Delete a document (cascades to DocumentChunk rows)."""
         await self._db.delete(document)

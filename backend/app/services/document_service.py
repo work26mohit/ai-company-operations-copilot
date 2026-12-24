@@ -75,10 +75,12 @@ class DocumentService:
         self._faiss = faiss_store or FaissIndexStore(
             base_dir=settings.data_dir,
             redis_url=settings.redis_url,
+            redis_key_prefix=settings.redis_key_prefix,
         )
         self._bm25 = bm25_store or Bm25IndexStore(
             base_dir=settings.data_dir,
             redis_url=settings.redis_url,
+            redis_key_prefix=settings.redis_key_prefix,
         )
         self._enqueue_ingestion = enqueue_ingestion or default_enqueue_ingestion
         self._enqueue_reindex = enqueue_reindex or default_enqueue_reindex
@@ -207,7 +209,10 @@ class DocumentService:
         )
         if doc is None:
             raise NotFoundError("Document not found")
-        if doc.processing_status == DocumentProcessingStatus.PROCESSING:
+        if doc.processing_status in (
+            DocumentProcessingStatus.QUEUED,
+            DocumentProcessingStatus.PROCESSING,
+        ):
             updated_at = doc.updated_at
             if updated_at.tzinfo is None:
                 updated_at = updated_at.replace(tzinfo=UTC)
@@ -215,6 +220,8 @@ class DocumentService:
                 minutes=self._settings.stale_processing_timeout_minutes
             )
             if updated_at >= stale_cutoff:
+                if doc.processing_status == DocumentProcessingStatus.QUEUED:
+                    raise ConflictError("Document is already queued for processing")
                 raise ConflictError("Document is currently processing")
 
         await self._repo.set_status(
@@ -236,6 +243,13 @@ class DocumentService:
             await self._db.commit()
             raise ExternalServiceError("Unable to queue document for reprocessing") from exc
 
+        logger.info(
+            "Queued document for reprocessing",
+            extra={
+                "document_id": str(doc.id),
+                "owner_user_id": str(owner_user_id),
+            },
+        )
         return DocumentRead.model_validate(doc)
 
     async def trigger_user_reindex(self, *, owner_user_id: uuid.UUID) -> None:
@@ -263,6 +277,7 @@ class DocumentService:
                 namespace="user_index",
                 owner_user_id=owner_user_id,
                 redis_url=self._settings.redis_url,
+                key_prefix=self._settings.redis_key_prefix,
             ):
                 if removed_faiss_ids:
                     self._faiss.remove_vectors(

@@ -2,6 +2,9 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "max_connections=50"]
+    cpus: 0.75
+    mem_limit: 512m
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-copilot_db}
       POSTGRES_USER: ${POSTGRES_USER:-copilot}
@@ -12,7 +15,7 @@ services:
       - "5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-copilot} -d ${POSTGRES_DB:-copilot_db}"]
-      interval: 5s
+      interval: 10s
       timeout: 5s
       retries: 10
     networks:
@@ -21,28 +24,52 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "${REDIS_MAXMEMORY:-192mb}", "--maxmemory-policy", "noeviction"]
+    cpus: 0.25
+    mem_limit: 256m
     expose:
       - "6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
+      interval: 10s
       timeout: 3s
       retries: 10
     networks:
       - copilot_net
 
   backend:
+    init: true
     build:
       context: ./backend
       dockerfile: Dockerfile
       target: dev
     restart: unless-stopped
+    stop_grace_period: 15s
+    cpus: 1.5
+    mem_limit: 1024m
+    command:
+      [
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--timeout-graceful-shutdown",
+        "5",
+      ]
     env_file:
       - .env
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-copilot}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-copilot_db}
       REDIS_URL: redis://redis:6379/0
       DATA_DIR: /app/data
+      OMP_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      OPENBLAS_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      MKL_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      NUMEXPR_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      VECLIB_MAXIMUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
     volumes:
       - copilot_data:/app/data
     ports:
@@ -58,28 +85,47 @@ services:
           "CMD",
           "python",
           "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5)",
         ]
-      interval: 10s
-      timeout: 5s
-      retries: 6
-      start_period: 60s
+      interval: 30s
+      timeout: 10s
+      retries: 4
+      start_period: 90s
     networks:
       - copilot_net
 
   worker:
+    init: true
     build:
       context: ./backend
       dockerfile: Dockerfile
       target: dev
     restart: unless-stopped
-    command: ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    stop_grace_period: 15s
+    cpus: 1.0
+    mem_limit: 512m
+    command:
+      [
+        "celery",
+        "-A",
+        "app.workers.celery_app:celery_app",
+        "worker",
+        "--loglevel=info",
+        "--concurrency=${CELERY_WORKER_CONCURRENCY:-1}",
+        "--max-tasks-per-child=${CELERY_WORKER_MAX_TASKS_PER_CHILD:-25}",
+      ]
     env_file:
       - .env
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-copilot}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-copilot_db}
       REDIS_URL: redis://redis:6379/0
       DATA_DIR: /app/data
+      OMP_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      OPENBLAS_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      MKL_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      NUMEXPR_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      VECLIB_MAXIMUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
     volumes:
       - copilot_data:/app/data
     depends_on:
@@ -88,19 +134,29 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "celery -A app.workers.celery_app:celery_app inspect ping -d celery@$$HOSTNAME"]
-      interval: 15s
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from pathlib import Path; import os, socket, urllib.parse; u = urllib.parse.urlparse(os.environ['REDIS_URL']); s = socket.create_connection((u.hostname or 'redis', u.port or 6379), timeout=2); s.sendall(b'*1\\r\\n$4\\r\\nPING\\r\\n'); assert b'PONG' in s.recv(16); s.close(); assert any(b'celery' in p.read_bytes() for p in Path('/proc').glob('[0-9]*/cmdline'))",
+        ]
+      interval: 30s
       timeout: 10s
-      retries: 5
-      start_period: 25s
+      retries: 4
+      start_period: 30s
     networks:
       - copilot_net
 
   frontend:
+    init: true
     build:
       context: ./frontend
       dockerfile: Dockerfile
     restart: unless-stopped
+    stop_grace_period: 15s
+    cpus: 0.5
+    mem_limit: 256m
     environment:
       VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000/api/v1}
       VITE_APP_TITLE: ${VITE_APP_TITLE:-AI Company Operations Copilot}

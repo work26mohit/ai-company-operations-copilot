@@ -16,10 +16,15 @@ from app.core.exceptions import (
     ValidationAppError,
 )
 from app.core.logging import sanitize_log_text
-from app.retrieval.bm25_store import Bm25IndexStore, tokenize_for_bm25
+from app.retrieval.bm25_store import Bm25IndexStore, clear_bm25_index_cache, tokenize_for_bm25
 from app.retrieval.embeddings import GeminiEmbeddingProvider
-from app.retrieval.faiss_store import FaissIndexStore, IndexCompatibilityError
-from app.retrieval.hybrid_retriever import compute_rrf_fusion
+from app.retrieval.faiss_store import (
+    FaissIndexStore,
+    IndexCompatibilityError,
+    clear_faiss_index_cache,
+)
+from app.retrieval.hybrid_retriever import HybridRetrieverService, compute_rrf_fusion
+from app.schemas.document import RetrievalSearchRequest
 from app.services.chunking_service import ChunkingService
 from app.services.document_parser import DocumentParser
 from app.services.file_validation_service import FileValidationService, sanitize_filename
@@ -76,10 +81,9 @@ def _make_minimal_pdf_bytes(text: str = "Hello Copilot PDF Page One") -> bytes:
     for off in offsets[1:]:
         out.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
     out.extend(
-        (
-            f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\n"
-            f"startxref\n{xref_pos}\n%%EOF\n"
-        ).encode("latin-1")
+        (f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").encode(
+            "latin-1"
+        )
     )
     return bytes(out)
 
@@ -421,3 +425,191 @@ def test_bm25_store_and_rrf_fusion(tmp_path: Path) -> None:
     assert fused[0][0] == c2
     assert fused[0][2] == "hybrid"
     assert math.isclose(fused[0][1], (1 / 62) + (1 / 61), rel_tol=1e-6)
+
+
+def test_faiss_and_bm25_index_lru_caches_hit_and_invalidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_faiss_index_cache()
+    clear_bm25_index_cache()
+
+    user_id = uuid.uuid4()
+    faiss_store = FaissIndexStore(base_dir=tmp_path, redis_url=None, num_threads=1, cache_maxsize=4)
+    faiss_store.add_vectors(
+        owner_user_id=user_id,
+        faiss_ids=[1],
+        vectors=[[1.0, 0.0, 0.0, 0.0]],
+        provider="gemini",
+        model="gemini-embedding-001",
+        dimension=4,
+    )
+
+    import faiss as faiss_mod
+
+    read_calls = 0
+    real_read_index = faiss_mod.read_index
+
+    def counting_read_index(path: str) -> object:
+        nonlocal read_calls
+        read_calls += 1
+        return real_read_index(path)
+
+    monkeypatch.setattr(faiss_mod, "read_index", counting_read_index)
+    hit1 = faiss_store.search(
+        owner_user_id=user_id,
+        query_vector=[1.0, 0.0, 0.0, 0.0],
+        top_k=1,
+        provider="gemini",
+        model="gemini-embedding-001",
+        dimension=4,
+    )
+    assert len(hit1) == 1
+    assert hit1[0][0] == 1 and hit1[0][1] == pytest.approx(1.0)
+    hit2 = faiss_store.search(
+        owner_user_id=user_id,
+        query_vector=[1.0, 0.0, 0.0, 0.0],
+        top_k=1,
+        provider="gemini",
+        model="gemini-embedding-001",
+        dimension=4,
+    )
+    assert len(hit2) == 1
+    assert hit2[0][0] == 1 and hit2[0][1] == pytest.approx(1.0)
+    assert read_calls == 1
+
+    # Adding vectors persists a new file and invalidates the cached index cleanly.
+    faiss_store.add_vectors(
+        owner_user_id=user_id,
+        faiss_ids=[2],
+        vectors=[[0.0, 1.0, 0.0, 0.0]],
+        provider="gemini",
+        model="gemini-embedding-001",
+        dimension=4,
+    )
+    hits_after_update = faiss_store.search(
+        owner_user_id=user_id,
+        query_vector=[0.0, 1.0, 0.0, 0.0],
+        top_k=1,
+        provider="gemini",
+        model="gemini-embedding-001",
+        dimension=4,
+    )
+    assert len(hits_after_update) == 1
+    assert hits_after_update[0][0] == 2 and hits_after_update[0][1] == pytest.approx(1.0)
+    # 1st search = 1, add_vectors loads existing index = 2, search after invalidation = 3.
+    assert read_calls == 3
+
+    bm25_store = Bm25IndexStore(base_dir=tmp_path, redis_url=None, cache_maxsize=4)
+    c1, c2 = uuid.uuid4(), uuid.uuid4()
+    bm25_store.rebuild_for_user(owner_user_id=user_id, chunk_records=[(c1, "alpha beta")])
+
+    from rank_bm25 import BM25Okapi as RealBm25
+
+    bm25_builds = 0
+
+    def counting_bm25(corpus: list[list[str]]) -> object:
+        nonlocal bm25_builds
+        bm25_builds += 1
+        return RealBm25(corpus)
+
+    monkeypatch.setattr("app.retrieval.bm25_store.BM25Okapi", counting_bm25)
+    assert bm25_store.search(owner_user_id=user_id, query="alpha", top_k=2)[0][0] == c1
+    assert bm25_store.search(owner_user_id=user_id, query="alpha", top_k=2)[0][0] == c1
+    assert bm25_builds == 1
+
+    bm25_store.rebuild_for_user(
+        owner_user_id=user_id,
+        chunk_records=[(c1, "alpha"), (c2, "gamma delta")],
+    )
+    assert bm25_store.search(owner_user_id=user_id, query="gamma", top_k=2)[0][0] == c2
+    assert bm25_builds == 2
+
+
+@pytest.mark.asyncio
+async def test_hybrid_retriever_avoids_duplicate_postgres_chunk_hydration(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from app.core.config import Settings
+    from pydantic import SecretStr
+
+    clear_faiss_index_cache()
+    clear_bm25_index_cache()
+
+    user_id = uuid.uuid4()
+    doc_id = uuid.uuid4()
+    c_vec = uuid.uuid4()
+    c_kw_only = uuid.uuid4()
+
+    settings = Settings(
+        app_env="test",
+        database_url="postgresql+psycopg://copilot:testpass@postgres:5432/copilot_test",
+        redis_url="redis://redis:6379/1",
+        jwt_secret_key=SecretStr("test-only-super-secret-jwt-key-minimum-32-chars-long"),
+        data_dir=str(tmp_path),
+        embedding_dimension=128,
+    )
+
+    chunk_vec = SimpleNamespace(
+        id=c_vec,
+        document_id=doc_id,
+        chunk_index=0,
+        faiss_vector_id=10,
+        chunk_text="vector and keyword policy text",
+        page_number=1,
+        section_title=None,
+        token_count=5,
+        metadata_json={},
+    )
+    chunk_kw = SimpleNamespace(
+        id=c_kw_only,
+        document_id=doc_id,
+        chunk_index=1,
+        faiss_vector_id=11,
+        chunk_text="keyword only policy section",
+        page_number=2,
+        section_title=None,
+        token_count=4,
+        metadata_json={},
+    )
+
+    faiss_store = MagicMock(spec=FaissIndexStore)
+    faiss_store.search.return_value = [(10, 0.92)]
+
+    bm25_store = MagicMock(spec=Bm25IndexStore)
+    bm25_store.has_index.return_value = True
+    bm25_store.search.return_value = [(c_vec, 1.5), (c_kw_only, 1.1)]
+
+    embedder = MagicMock()
+    embedder.provider_name = "gemini"
+    embedder.model_name = "gemini-embedding-001"
+    embedder.dimension = 4
+    embedder.embed_query.return_value = [1.0, 0.0, 0.0, 0.0]
+
+    fake_db = MagicMock()
+    retriever = HybridRetrieverService(
+        db=fake_db,
+        settings=settings,
+        faiss_store=faiss_store,
+        bm25_store=bm25_store,
+        embedding_provider=embedder,
+    )
+    retriever._repo.get_chunks_by_faiss_ids_for_owner = AsyncMock(  # type: ignore[method-assign]
+        return_value=[(chunk_vec, "handbook.txt")]
+    )
+    retriever._repo.get_chunks_by_ids_for_owner = AsyncMock(  # type: ignore[method-assign]
+        return_value=[(chunk_kw, "handbook.txt")]
+    )
+
+    response = await retriever.search(
+        owner_user_id=user_id,
+        request=RetrievalSearchRequest(query="policy", mode="hybrid", top_k=5),
+    )
+    assert [item.chunk_id for item in response.results] == [c_vec, c_kw_only]
+    # Only the keyword-only chunk (c_kw_only) needed secondary PostgreSQL hydration.
+    retriever._repo.get_chunks_by_ids_for_owner.assert_awaited_once()
+    await_args = retriever._repo.get_chunks_by_ids_for_owner.await_args
+    assert await_args is not None
+    assert await_args.kwargs["chunk_ids"] == [c_kw_only]

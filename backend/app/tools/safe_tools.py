@@ -9,8 +9,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.core.config import Settings
 from app.models.user import UserRole
+from app.services.business_service import BusinessOperationsService
+from app.tools.business_tools import register_business_tools
 from app.tools.registry import ToolDefinition, ToolRegistry
+from app.tools.research_tools import ResearchSearchToolAdapter, register_research_tools
 
 
 class CalculateInput(BaseModel):
@@ -109,32 +113,38 @@ def _run_get_platform_capabilities(args: BaseModel) -> PlatformCapabilitiesOutpu
     active = [
         "JWT authentication and RBAC (admin, employee)",
         "Knowledge Base upload (PDF, DOCX, CSV, TXT) and hybrid retrieval (FAISS + BM25 + RRF)",
-        "Phase 3 AI Assistant foundation (chat, intent routing, safe read-only demo tools)",
+        "AI Assistant foundation (intent routing, safe read-only demo tools)",
+        "Phase 4 Knowledge Assistant (agentic RAG with grounded citations & insufficiency checks)",
+        "Phase 5 Business Operations Agent "
+        "(8 read-only business tools & deterministic refund policy)",
+        "Phase 6 Persistent Conversations, LangGraph Checkpointing & HITL Approvals "
+        "(request_refund, create_support_ticket)",
+        "Phase 7 Multi-Step Research Agent with Tavily web search, bounded iterations, "
+        "validated citations, and persisted reports",
     ]
     planned = (
         [
-            "Phase 4: Grounded Knowledge Assistant (RAG Q&A with citations)",
-            "Phase 5: Operations Agent and business tools",
-            "Phase 6: Persistent LangGraph checkpoints and human approvals",
-            "Phase 7: Research Agent",
+            "Phase 8: Security hardening & guardrails expansion",
+            "Phase 9: Ragas / DeepEval quality evaluation & Langfuse observability",
         ]
         if parsed.include_planned
         else [
-            "Knowledge Assistant Q&A (Phase 4)",
-            "Operations Agent tools (Phase 5)",
-            "Human Approvals & Memory (Phase 6)",
-            "Research Agent (Phase 7)",
+            "Evaluation Suite (Phase 9)",
         ]
     )
     return PlatformCapabilitiesOutput(
-        active_phase="Phase 3",
+        active_phase="Phase 7",
         active_capabilities=active,
         unavailable_future_capabilities=planned,
     )
 
 
-def build_phase3_tool_registry() -> ToolRegistry:
-    """Create and populate the explicit Phase 3 demonstration tool registry."""
+def build_phase3_tool_registry(
+    business_service: BusinessOperationsService | None = None,
+    research_adapter: ResearchSearchToolAdapter | None = None,
+    settings: Settings | None = None,
+) -> ToolRegistry:
+    """Create and populate the explicit allowlisted Phase 3-5 read-only tool registry."""
     registry = ToolRegistry()
     all_roles = frozenset({UserRole.EMPLOYEE, UserRole.ADMIN})
 
@@ -151,6 +161,7 @@ def build_phase3_tool_registry() -> ToolRegistry:
             handler=_run_calculate,
             timeout_seconds=3.0,
             read_only=True,
+            tool_category="general",
         )
     )
     registry.register(
@@ -164,6 +175,7 @@ def build_phase3_tool_registry() -> ToolRegistry:
             handler=_run_get_current_datetime,
             timeout_seconds=3.0,
             read_only=True,
+            tool_category="general",
         )
     )
     registry.register(
@@ -179,6 +191,11 @@ def build_phase3_tool_registry() -> ToolRegistry:
             handler=_run_get_platform_capabilities,
             timeout_seconds=3.0,
             read_only=True,
+            tool_category="general",
         )
     )
+    if business_service is not None:
+        register_business_tools(registry, business_service)
+    if research_adapter is not None:
+        register_research_tools(registry, research_adapter, settings=settings)
     return registry

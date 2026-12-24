@@ -11,8 +11,10 @@ from celery.signals import after_setup_logger, after_setup_task_logger
 
 from app.core.config import get_settings
 from app.core.logging import JsonLogFormatter
+from app.core.runtime import configure_numerical_threads
 
 settings = get_settings()
+configure_numerical_threads(settings.faiss_num_threads)
 
 celery_app = Celery(
     "copilot_worker",
@@ -28,9 +30,20 @@ celery_app.conf.update(
     timezone="UTC",
     enable_utc=True,
     task_acks_late=True,
-    worker_prefetch_multiplier=1,
+    worker_prefetch_multiplier=settings.celery_worker_prefetch_multiplier,
+    worker_max_tasks_per_child=settings.celery_worker_max_tasks_per_child,
     task_reject_on_worker_lost=True,
     broker_connection_retry_on_startup=True,
+    broker_transport_options={
+        "socket_timeout": 5,
+        "socket_connect_timeout": 5,
+    },
+    task_publish_retry_policy={
+        "max_retries": 2,
+        "interval_start": 0.1,
+        "interval_max": 0.5,
+        "interval_step": 0.2,
+    },
     worker_hijack_root_logger=False,
 )
 

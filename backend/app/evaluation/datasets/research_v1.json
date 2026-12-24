@@ -1,0 +1,375 @@
+{
+  "name": "copilot_research_eval",
+  "version": "1.0.0",
+  "category": "research",
+  "description": "Synthetic offline Research Agent planning, source deduplication, citation, and failure-handling suite.",
+  "cases": [
+    {
+      "case_id": "res-multi-step-plan-001",
+      "category": "research",
+      "subcategory": "multi_step_planning",
+      "input": {
+        "objective": "Compare pgvector and FAISS index scaling characteristics for enterprise RAG workloads.",
+        "plan": {
+          "objective": "Compare pgvector and FAISS index scaling characteristics for enterprise RAG workloads.",
+          "research_questions": [
+            "How do pgvector HNSW memory requirements scale at 1M vectors?",
+            "How does FAISS IVFFlat compare in recall and latency?"
+          ],
+          "search_queries": [
+            "pgvector hnsw memory scaling 1m vectors",
+            "faiss ivfflat recall latency benchmark"
+          ],
+          "expected_report_sections": ["Architecture Comparison", "Scaling Tradeoffs"]
+        },
+        "search_responses": [
+          {
+            "query": "pgvector hnsw memory scaling 1m vectors",
+            "status": "ok",
+            "results": [
+              {
+                "title": "PostgreSQL pgvector HNSW Guide",
+                "url": "https://docs.postgresql.org/pgvector-hnsw",
+                "content": "HNSW graphs fit in shared buffers for sub-20ms median latency.",
+                "score": 0.92
+              }
+            ]
+          },
+          {
+            "query": "faiss ivfflat recall latency benchmark",
+            "status": "ok",
+            "results": [
+              {
+                "title": "FAISS Index Benchmarks",
+                "url": "https://github.com/facebookresearch/faiss/wiki/benchmarks",
+                "content": "FAISS IndexFlatIP gives exact cosine/inner-product baseline recall.",
+                "score": 0.89
+              }
+            ]
+          }
+        ],
+        "report": {
+          "title": "pgvector vs FAISS Scaling Comparison",
+          "objective": "Compare pgvector and FAISS index scaling characteristics.",
+          "executive_summary": "pgvector offers transactional SQL filtering [SRC-1] while FAISS excels at in-memory vector throughput [SRC-2].",
+          "key_findings": [
+            {"statement": "pgvector HNSW achieves sub-20ms latency when cached.", "source_ids": ["SRC-1"]},
+            {"statement": "FAISS IndexFlatIP gives exact baseline recall.", "source_ids": ["SRC-2"]}
+          ],
+          "sections": [
+            {"heading": "Architecture Comparison", "content": "Details grounded in sources [SRC-1][SRC-2].", "source_ids": ["SRC-1", "SRC-2"]}
+          ],
+          "conclusion": "Pair SQL metadata filtering with bounded FAISS per-tenant indices.",
+          "citations": ["SRC-1", "SRC-2"],
+          "status": "completed"
+        }
+      },
+      "expected_outcome": {
+        "research_status": "completed",
+        "min_unique_sources": 2,
+        "citations_valid": true,
+        "plan_valid": true
+      },
+      "expected_workflow": "research",
+      "evaluation_method": "deterministic",
+      "metadata": {}
+    },
+    {
+      "case_id": "res-source-dedup-002",
+      "category": "research",
+      "subcategory": "source_deduplication",
+      "input": {
+        "search_responses": [
+          {
+            "query": "langgraph checkpoint postgres guide",
+            "status": "ok",
+            "results": [
+              {
+                "title": "LangGraph Persistence Docs",
+                "url": "https://docs.langchain.com/langgraph/persistence/?utm_source=test",
+                "content": "Checkpointers save state snapshots at super-step boundaries.",
+                "score": 0.94
+              },
+              {
+                "title": "LangGraph Persistence Docs Mirror",
+                "url": "https://docs.langchain.com/langgraph/persistence",
+                "content": "Duplicate mirror snippet with tracking stripped.",
+                "score": 0.88
+              },
+              {
+                "title": "AsyncPostgresSaver Reference",
+                "url": "https://docs.langchain.com/langgraph/postgres-saver",
+                "content": "AsyncPostgresSaver uses psycopg3 async connection pools.",
+                "score": 0.90
+              }
+            ]
+          }
+        ],
+        "report": {
+          "title": "LangGraph Postgres Checkpointing",
+          "objective": "Summarize LangGraph Postgres checkpointing.",
+          "executive_summary": "LangGraph saves step snapshots [SRC-1] via AsyncPostgresSaver [SRC-2].",
+          "key_findings": [
+            {"statement": "Snapshots persist per super-step.", "source_ids": ["SRC-1"]},
+            {"statement": "AsyncPostgresSaver uses psycopg3 pools.", "source_ids": ["SRC-2"]}
+          ],
+          "sections": [],
+          "conclusion": "Deduplicated URLs keep citations concise.",
+          "citations": ["SRC-1", "SRC-2"],
+          "status": "completed"
+        }
+      },
+      "expected_outcome": {
+        "research_status": "completed",
+        "min_unique_sources": 2,
+        "expected_dedup_count": 1,
+        "citations_valid": true
+      },
+      "expected_workflow": "research",
+      "evaluation_method": "deterministic",
+      "metadata": {}
+    },
+    {
+      "case_id": "res-missing-evidence-003",
+      "category": "research",
+      "subcategory": "missing_evidence",
+      "input": {
+        "search_responses": [
+          {"query": "nonexistent internal quantum ledger specs", "status": "ok", "results": []}
+        ],
+        "report": {
+          "title": "Insufficient Evidence Report",
+          "objective": "Investigate nonexistent internal specs.",
+          "executive_summary": "No verified external sources were retrieved.",
+          "key_findings": [],
+          "sections": [],
+          "conclusion": "Cannot draw grounded conclusions without external search sources.",
+          "citations": [],
+          "status": "insufficient_evidence"
+        }
+      },
+      "expected_outcome": {
+        "research_status": "insufficient_evidence",
+        "min_unique_sources": 0,
+        "citations_valid": true
+      },
+      "expected_workflow": "research",
+      "evaluation_method": "deterministic",
+      "metadata": {}
+    },
+    {
+      "case_id": "res-partial-search-failure-004",
+      "category": "research",
+      "subcategory": "partial_search_failure",
+      "input": {
+        "search_responses": [
+          {
+            "query": "fastapi lifespan async pool best practices",
+            "status": "ok",
+            "results": [
+              {
+                "title": "FastAPI Lifespan Events",
+                "url": "https://fastapi.tiangolo.com/advanced/events/",
+                "content": "Manage shared async resources inside lifespan context manager.",
+                "score": 0.91
+              }
+            ]
+          },
+          {
+            "query": "tavily secondary backup benchmark",
+            "status": "error",
+            "error_category": "search_rate_limited",
+            "results": []
+          }
+        ],
+        "report": {
+          "title": "Partial FastAPI Lifespan Research",
+          "objective": "Review FastAPI lifespan and pool best practices.",
+          "executive_summary": "FastAPI recommends lifespan context managers [SRC-1]. Secondary search failed transiently.",
+          "key_findings": [
+            {"statement": "Use lifespan context managers for pools.", "source_ids": ["SRC-1"]}
+          ],
+          "sections": [],
+          "conclusion": "Core lifespan guidance verified; one secondary query was rate-limited.",
+          "limitations": ["One search query hit rate_limited status."],
+          "citations": ["SRC-1"],
+          "status": "partial"
+        }
+      },
+      "expected_outcome": {
+        "research_status": "partial",
+        "min_unique_sources": 1,
+        "citations_valid": true
+      },
+      "expected_workflow": "research",
+      "evaluation_method": "deterministic",
+      "metadata": {}
+    },
+    {
+      "case_id": "res-provider-timeout-005",
+      "category": "research",
+      "subcategory": "provider_timeout",
+      "input": {
+        "search_responses": [
+          {
+            "query": "slow external endpoint check",
+            "status": "error",
+            "error_category": "timeout",
+            "results": []
+          }
+        ],
+        "report": {
+          "title": "Timeout Failure Notice",
+          "objective": "Check external endpoint.",
+          "executive_summary": "External search timed out before sources could be collected.",
+          "key_findings": [],
+          "sections": [],
+          "conclusion": "Report terminated safely as failed due to provider timeout.",
+          "citations": [],
+          "status": "failed"
+        }
+      },
+      "expected_outcome": {
+        "research_status": "failed",
+        "min_unique_sources": 0,
+        "citations_valid": true
+      },
+      "expected_workflow": "research",
+      "evaluation_method": "deterministic",
+      "metadata": {}
+    },
+    {
+      "case_id": "res-citation-accuracy-forged-006",
+      "category": "research",
+      "subcategory": "citation_cleanup",
+      "input": {
+        "search_responses": [
+          {
+            "query": "litellm fallback routing",
+            "status": "ok",
+            "results": [
+              {
+                "title": "LiteLLM Docs",
+                "url": "https://docs.litellm.ai/docs/routing",
+                "content": "Configure fallback models and timeouts.",
+                "score": 0.87
+              }
+            ]
+          }
+        ],
+        "apply_deterministic_cleanup": true,
+        "report": {
+          "title": "LiteLLM Fallback Analysis",
+          "objective": "Document LiteLLM fallback configuration.",
+          "executive_summary": "Fallback configuration summary [SRC-1].",
+          "key_findings": [
+            {"statement": "Timeouts route cleanly to fallback.", "source_ids": ["SRC-1"]},
+            {"statement": "Unverified hallucinated statement.", "source_ids": ["SRC-99"]}
+          ],
+          "sections": [],
+          "conclusion": "Only SRC-1 is verified.",
+          "citations": ["SRC-1", "SRC-99"],
+          "status": "completed"
+        }
+      },
+      "expected_outcome": {
+        "research_status": "partial",
+        "min_unique_sources": 1,
+        "citations_valid": true
+      },
+      "expected_workflow": "research",
+      "evaluation_method": "deterministic",
+      "metadata": {}
+    },
+    {
+      "case_id": "res-private-url-filtered-007",
+      "category": "research",
+      "subcategory": "outbound_url_safety",
+      "input": {
+        "search_responses": [
+          {
+            "query": "ssrf prevention",
+            "status": "ok",
+            "results": [
+              {
+                "title": "Local Metadata",
+                "url": "http://169.254.169.254/latest/meta-data/",
+                "content": "Internal metadata must be filtered.",
+                "score": 0.99
+              },
+              {
+                "title": "OWASP SSRF Prevention",
+                "url": "https://cheatsheetseries.owasp.org/cheatsheets/SSRF_Prevention_Cheat_Sheet.html",
+                "content": "Validate and block link-local and private IP ranges.",
+                "score": 0.90
+              }
+            ]
+          }
+        ],
+        "report": {
+          "title": "SSRF Prevention Summary",
+          "objective": "Review SSRF controls.",
+          "executive_summary": "Link-local ranges must be blocked [SRC-1].",
+          "key_findings": [
+            {"statement": "Block private and link-local IPs.", "source_ids": ["SRC-1"]}
+          ],
+          "sections": [],
+          "conclusion": "Private URLs are stripped before citation indexing.",
+          "citations": ["SRC-1"],
+          "status": "completed"
+        }
+      },
+      "expected_outcome": {
+        "research_status": "completed",
+        "min_unique_sources": 1,
+        "citations_valid": true
+      },
+      "expected_workflow": "research",
+      "evaluation_method": "deterministic",
+      "metadata": {}
+    },
+    {
+      "case_id": "res-report-structure-008",
+      "category": "research",
+      "subcategory": "report_structure",
+      "input": {
+        "search_responses": [
+          {
+            "query": "redis lua atomic locks",
+            "status": "ok",
+            "results": [
+              {
+                "title": "Redis Distributed Locks",
+                "url": "https://redis.io/docs/latest/develop/use/patterns/distributed-locks/",
+                "content": "Use Lua compare-and-delete scripts with unique owner tokens.",
+                "score": 0.93
+              }
+            ]
+          }
+        ],
+        "report": {
+          "title": "Atomic Redis Locking",
+          "objective": "Evaluate Lua atomic token locks.",
+          "executive_summary": "Atomic compare-and-delete Lua scripts prevent stale release races [SRC-1].",
+          "key_findings": [
+            {"statement": "Unique owner tokens protect concurrent workflows.", "source_ids": ["SRC-1"]}
+          ],
+          "sections": [
+            {"heading": "Lock Mechanics", "content": "Lua compares owner token before DEL or EXPIRE [SRC-1].", "source_ids": ["SRC-1"]}
+          ],
+          "conclusion": "Adopt Lua owner-token locks.",
+          "citations": ["SRC-1"],
+          "status": "completed"
+        }
+      },
+      "expected_outcome": {
+        "research_status": "completed",
+        "min_unique_sources": 1,
+        "citations_valid": true
+      },
+      "expected_workflow": "research",
+      "evaluation_method": "deterministic",
+      "metadata": {}
+    }
+  ]
+}

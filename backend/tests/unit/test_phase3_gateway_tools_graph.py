@@ -10,22 +10,29 @@ import litellm
 import pytest
 from app.agents.graph import (
     build_copilot_graph,
+    route_after_citation_validation,
+    route_after_evidence_validation,
     route_after_generation,
+    route_after_grounded_generation,
+    route_after_retrieval,
     route_after_tools,
     route_after_validation,
     route_by_intent,
 )
 from app.agents.nodes import CopilotGraphNodes
-from app.agents.schemas import IntentClassification, IntentType
+from app.agents.schemas import AnswerStatus, IntentClassification, IntentType
 from app.agents.state import AgentState
 from app.core.config import Settings
 from app.core.exceptions import ExternalServiceError, ExternalServicePermanentError
+from app.core.runtime import configure_numerical_threads
 from app.llm.gateway import (
     ChatCompletionResult,
     LiteLLMGateway,
     StructuredCompletionResult,
     StructuredOutputValidationError,
     TokenUsage,
+    is_litellm_loaded,
+    prewarm_litellm_runtime,
 )
 from app.models.user import UserRole
 from app.tools.registry import ToolDefinition, ToolRegistry
@@ -74,14 +81,30 @@ def _base_state(**overrides: Any) -> AgentState:
         "provider_used": None,
         "model_used": None,
         "fallback_used": False,
+        "limit_reached": False,
         "error": None,
         "error_category": None,
         "step_count": 0,
         "tool_call_count": 0,
-        "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        "token_usage": {"input_tokens": None, "output_tokens": None, "total_tokens": None},
         "max_steps": 6,
         "max_tool_calls": 2,
         "max_input_chars": 200,
+        "knowledge_query": None,
+        "knowledge_rewrites_used": 0,
+        "retrieval_mode": None,
+        "retrieval_duration_ms": None,
+        "retrieved_candidate_count": None,
+        "evidence_items": [],
+        "has_accessible_documents": None,
+        "documents_processing_count": 0,
+        "evidence_sufficient": False,
+        "answer_status": None,
+        "citation_ids": [],
+        "citations": [],
+        "generation_duration_ms": None,
+        "citation_correction_used": False,
+        "knowledge_status": None,
     }
     state.update(overrides)  # type: ignore[typeddict-item]
     return state
@@ -217,10 +240,42 @@ async def test_gateway_eligible_fallback_and_capability_guard(
 
     # If fallback model does NOT support tool calling, refuse fallback cleanly.
     calls.clear()
-    monkeypatch.setattr(litellm, "supports_function_calling", lambda model: False)
+    monkeypatch.setattr(
+        litellm,
+        "supports_function_calling",
+        lambda model: "gemini" in model,
+    )
     with pytest.raises(ExternalServiceError):
         await gateway.ainvoke_chat([], tools=[{"name": "calculate"}])
     assert calls == ["primary"]
+
+    # If primary model itself lacks required capabilities, fail permanently before calling.
+    calls.clear()
+    monkeypatch.setattr(litellm, "supports_function_calling", lambda *_, **__: False)
+    with pytest.raises(ExternalServicePermanentError):
+        await gateway.ainvoke_chat([], tools=[{"name": "calculate"}])
+    assert calls == []
+
+
+def test_build_chat_model_omits_only_unsupported_optional_temperature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gateway = LiteLLMGateway(_make_settings(llm_temperature=0.35))
+    monkeypatch.setattr(
+        litellm,
+        "get_supported_openai_params",
+        lambda model: (
+            ["max_tokens", "tools", "response_format"]
+            if "3.5" in model
+            else ["temperature", "max_tokens", "tools", "response_format"]
+        ),
+    )
+    gem35 = gateway._build_chat_model(model_id="gemini/gemini-3.5-flash-lite", api_key="k")
+    assert gem35.temperature is None
+    assert gem35.max_tokens == 1024
+
+    groq = gateway._build_chat_model(model_id="groq/openai/gpt-oss-20b", api_key="k")
+    assert groq.temperature == pytest.approx(0.35)
 
 
 @pytest.mark.asyncio
@@ -235,15 +290,25 @@ async def test_gateway_structured_output_validation_and_repair(
         confidence=0.92,
         reason="General math query.",
     )
-    # First attempt fails parsing; bounded repair succeeds
+    # First attempt fails parsing; bounded repair succeeds and tokens sum across both attempts
     fake = _FakeRunnable(
         [
             {
-                "raw": AIMessage(content="bad json"),
+                "raw": AIMessage(
+                    content="bad json",
+                    usage_metadata={"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+                ),
                 "parsed": None,
                 "parsing_error": ValueError("bad"),
             },
-            {"raw": AIMessage(content="{}"), "parsed": valid_intent, "parsing_error": None},
+            {
+                "raw": AIMessage(
+                    content="{}",
+                    usage_metadata={"input_tokens": 20, "output_tokens": 7, "total_tokens": 27},
+                ),
+                "parsed": valid_intent,
+                "parsing_error": None,
+            },
         ]
     )
     monkeypatch.setattr(gateway, "_build_chat_model", lambda **_kw: fake)
@@ -251,6 +316,9 @@ async def test_gateway_structured_output_validation_and_repair(
     assert res.repaired is True
     assert isinstance(res.parsed, IntentClassification)
     assert res.parsed.intent == IntentType.GENERAL
+    assert res.token_usage.input_tokens == 31
+    assert res.token_usage.output_tokens == 11
+    assert res.token_usage.total_tokens == 42
 
     # Repeated invalid responses fail with StructuredOutputValidationError
     fake_bad = _FakeRunnable(
@@ -274,12 +342,45 @@ def test_graph_conditional_routing_functions() -> None:
 
     assert route_by_intent(_base_state(intent=IntentType.GENERAL.value)) == "generate_response"
     assert (
-        route_by_intent(_base_state(intent=IntentType.KNOWLEDGE.value))
+        route_by_intent(_base_state(intent=IntentType.KNOWLEDGE.value)) == "prepare_knowledge_query"
+    )
+    assert route_by_intent(_base_state(intent=IntentType.OPERATIONS.value)) == "operations_agent"
+    assert route_by_intent(_base_state(intent=IntentType.RESEARCH.value)) == "initialize_research"
+    assert (
+        route_by_intent(_base_state(intent=IntentType.UNSUPPORTED.value))
         == "handle_unavailable_intent"
     )
     assert (
-        route_by_intent(_base_state(intent=IntentType.OPERATIONS.value))
-        == "handle_unavailable_intent"
+        route_after_retrieval(_base_state(has_accessible_documents=False, evidence_items=[]))
+        == "handle_insufficient_evidence"
+    )
+    assert (
+        route_after_retrieval(
+            _base_state(has_accessible_documents=True, evidence_items=[{"evidence_id": "EV-1"}])
+        )
+        == "validate_retrieved_evidence"
+    )
+    assert (
+        route_after_evidence_validation(_base_state(evidence_sufficient=True, step_count=4))
+        == "generate_grounded_answer"
+    )
+    assert (
+        route_after_grounded_generation(
+            _base_state(answer_status=AnswerStatus.INSUFFICIENT_EVIDENCE.value)
+        )
+        == "handle_insufficient_evidence"
+    )
+    assert (
+        route_after_grounded_generation(_base_state(answer_status=AnswerStatus.ANSWERED.value))
+        == "validate_citations"
+    )
+    assert (
+        route_after_citation_validation(_base_state(knowledge_status="citation_validation_failed"))
+        == "handle_insufficient_evidence"
+    )
+    assert (
+        route_after_citation_validation(_base_state(knowledge_status="grounded"))
+        == "format_final_response"
     )
 
     assert (
@@ -292,11 +393,14 @@ def test_graph_conditional_routing_functions() -> None:
         route_after_generation(
             _base_state(tool_calls=[{"name": "calculate"}], tool_call_count=2, max_tool_calls=2)
         )
-        == "format_final_response"
+        == "handle_execution_limit"
     )
     assert route_after_generation(_base_state(tool_calls=[])) == "format_final_response"
 
-    assert route_after_tools(_base_state(step_count=6, max_steps=6)) == "format_final_response"
+    assert route_after_tools(_base_state(step_count=6, max_steps=6)) == "handle_execution_limit"
+    assert route_after_tools(_base_state(limit_reached=True, step_count=2, max_steps=6)) == (
+        "handle_execution_limit"
+    )
     assert route_after_tools(_base_state(step_count=2, max_steps=6)) == "generate_response"
 
 
@@ -419,9 +523,115 @@ async def test_graph_enforces_max_tool_calls_and_node_isolation() -> None:
     )
     assert final_state["tool_call_count"] == 2
     assert len(final_state["tool_summaries"]) == 2
-    assert final_state["final_response"] is not None
+    assert final_state["limit_reached"] is True
+    assert final_state["error_category"] == "max_tool_calls_exceeded"
+    assert "budget" in str(final_state["final_response"]).lower()
+
+    # Single-turn multi-tool batch cannot exceed max_tool_calls and terminates explicitly.
+    multi_batch_msg = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "b1", "name": "calculate", "args": {"operation": "add", "a": 1, "b": 1}},
+            {"id": "b2", "name": "calculate", "args": {"operation": "add", "a": 2, "b": 2}},
+            {"id": "b3", "name": "calculate", "args": {"operation": "add", "a": 3, "b": 3}},
+        ],
+    )
+    gateway.ainvoke_chat = AsyncMock(  # type: ignore[method-assign]
+        return_value=ChatCompletionResult(
+            message=multi_batch_msg,
+            provider="gemini",
+            model="gemini/gemini-2.5-flash",
+            fallback_used=False,
+            token_usage=TokenUsage(None, None, None),
+            duration_ms=5,
+        )
+    )
+    batch_state = await graph.ainvoke(
+        _base_state(user_input="Do 3 calculations", max_tool_calls=2, max_steps=10)
+    )
+    assert batch_state["tool_call_count"] == 2
+    assert batch_state["limit_reached"] is True
+    assert batch_state["error_category"] == "max_tool_calls_exceeded"
+    assert [s["status"] for s in batch_state["tool_summaries"]] == [
+        "completed",
+        "completed",
+        "denied",
+    ]
+    assert batch_state["token_usage"]["total_tokens"] == 15  # Only from classify_intent, no zeros
 
     # Test single node directly
     nodes = CopilotGraphNodes(gateway=gateway, tool_registry=registry)
     too_long = await nodes.validate_input(_base_state(user_input="x" * 205, max_input_chars=200))
     assert too_long["error_category"] == "input_too_long"
+
+
+def test_runtime_threads_and_prewarm_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
+    configure_numerical_threads(1)
+    import os
+
+    assert os.environ["OMP_NUM_THREADS"] == "1"
+    assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "True"
+    assert prewarm_litellm_runtime() is True
+    assert is_litellm_loaded() is True
+
+
+@pytest.mark.asyncio
+async def test_agent_service_concurrency_semaphore_caps_parallel_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.schemas.agent import AgentRunRequest
+    from app.services import agent_service as svc_mod
+    from app.services.agent_service import AgentExecutionService
+
+    settings = _make_settings(agent_max_concurrent_runs=2)
+    fake_db = MagicMock()
+    fake_db.commit = AsyncMock()
+    service = AgentExecutionService(db=fake_db, settings=settings, gateway=LiteLLMGateway(settings))
+
+    async def _assign_id_create_run(run: Any) -> Any:
+        if run.id is None:
+            run.id = uuid.uuid4()
+        return run
+
+    service._repo = MagicMock()
+    service._repo.create_run = AsyncMock(side_effect=_assign_id_create_run)
+    service._repo.finish_run = AsyncMock()
+
+    active = 0
+    max_active = 0
+
+    class _FakeGraph:
+        async def ainvoke(self, state: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.05)
+            active -= 1
+            return {
+                **state,
+                "intent": IntentType.GENERAL.value,
+                "intent_confidence": 0.9,
+                "provider_used": "gemini",
+                "model_used": settings.llm_primary_model,
+                "final_response": "ok",
+                "tool_summaries": [],
+                "token_usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            }
+
+    monkeypatch.setattr(svc_mod, "build_copilot_graph", lambda **_kw: _FakeGraph())
+    user = SimpleNamespace(id=uuid.uuid4(), role=UserRole.EMPLOYEE)
+
+    results = await asyncio.gather(
+        *[
+            service.run_agent(user=user, payload=AgentRunRequest(message=f"hi {i}"))  # type: ignore[arg-type]
+            for i in range(4)
+        ]
+    )
+    assert len(results) == 4
+    assert max_active == 2

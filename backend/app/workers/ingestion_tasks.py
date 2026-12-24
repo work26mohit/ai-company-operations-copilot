@@ -12,13 +12,18 @@ from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.exceptions import (
     ExternalServiceError,
     ExternalServicePermanentError,
     ExternalServiceRateLimitError,
 )
 from app.core.logging import celery_task_id_ctx
+from app.core.test_isolation import (
+    assert_safe_celery_test_config,
+    assert_test_runtime_settings_isolated,
+    verify_sync_connected_test_database,
+)
 from app.services.ingestion_service import IngestionPipelineService, sanitize_processing_error
 from app.workers.celery_app import celery_app
 
@@ -28,8 +33,37 @@ logger = logging.getLogger(__name__)
 @lru_cache(maxsize=1)
 def _get_sync_session_factory() -> sessionmaker[Session]:
     settings = get_settings()
-    engine = create_engine(settings.sync_database_url, pool_pre_ping=True, pool_size=5)
+    if settings.app_env == "test":
+        assert_test_runtime_settings_isolated(settings)
+    engine = create_engine(
+        settings.sync_database_url,
+        pool_pre_ping=True,
+        pool_size=settings.worker_db_pool_size,
+        max_overflow=settings.worker_db_max_overflow,
+        pool_recycle=1800,
+    )
+    if settings.app_env == "test":
+        with engine.connect() as conn:
+            verify_sync_connected_test_database(conn)
     return sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+
+
+def clear_worker_session_cache() -> None:
+    """Dispose cached worker engine/session factory cleanly."""
+    _get_sync_session_factory.cache_clear()
+
+
+def _guard_worker_settings(settings: Settings) -> None:
+    if settings.app_env == "test":
+        assert_test_runtime_settings_isolated(settings)
+        assert_safe_celery_test_config(
+            broker_url=str(celery_app.conf.broker_url or settings.effective_celery_broker_url),
+            result_backend=str(
+                celery_app.conf.result_backend or settings.effective_celery_result_backend
+            ),
+            data_dir=settings.data_dir,
+            database_url=settings.sync_database_url,
+        )
 
 
 @celery_app.task(
@@ -46,6 +80,7 @@ def ingest_document_task(
     task_id = getattr(self.request, "id", None)
     token = celery_task_id_ctx.set(task_id)
     settings = get_settings()
+    _guard_worker_settings(settings)
     pipeline = IngestionPipelineService(
         session_factory=_get_sync_session_factory(),
         settings=settings,
@@ -141,6 +176,7 @@ def reindex_user_documents_task(self: Any, owner_user_id_str: str) -> int:
     task_id = getattr(self.request, "id", None)
     token = celery_task_id_ctx.set(task_id)
     settings = get_settings()
+    _guard_worker_settings(settings)
     pipeline = IngestionPipelineService(
         session_factory=_get_sync_session_factory(),
         settings=settings,

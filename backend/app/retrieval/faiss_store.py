@@ -5,18 +5,36 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import uuid
+from collections import OrderedDict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import faiss
-import numpy as np
+from app.core.runtime import configure_numerical_threads
 
-from app.core.exceptions import ConflictError
-from app.retrieval.locking import user_write_lock
+_DEFAULT_THREADS = int(os.environ.get("FAISS_NUM_THREADS", "1") or "1")
+configure_numerical_threads(_DEFAULT_THREADS)
+
+import faiss  # noqa: E402
+import numpy as np  # noqa: E402
+
+from app.core.exceptions import ConflictError  # noqa: E402
+from app.retrieval.locking import user_write_lock  # noqa: E402
 
 logger = logging.getLogger(__name__)
+
+_FAISS_CACHE_GUARD = threading.Lock()
+_FAISS_INDEX_CACHE: OrderedDict[tuple[str, str], tuple[int, int, str, str, int, faiss.Index]] = (
+    OrderedDict()
+)
+
+
+def clear_faiss_index_cache() -> None:
+    """Clear the bounded in-process FAISS index cache (primarily for tests)."""
+    with _FAISS_CACHE_GUARD:
+        _FAISS_INDEX_CACHE.clear()
 
 
 class IndexCompatibilityError(ConflictError):
@@ -26,10 +44,22 @@ class IndexCompatibilityError(ConflictError):
 class FaissIndexStore:
     """Manages strictly isolated per-user FAISS IndexIDMap2(IndexFlatIP) indexes."""
 
-    def __init__(self, *, base_dir: str | Path, redis_url: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        base_dir: str | Path,
+        redis_url: str | None = None,
+        redis_key_prefix: str = "",
+        num_threads: int = 1,
+        cache_maxsize: int = 16,
+    ) -> None:
         self._root = (Path(base_dir).resolve() / "faiss").resolve()
         self._root.mkdir(parents=True, exist_ok=True)
         self._redis_url = redis_url
+        self._redis_key_prefix = redis_key_prefix
+        self._num_threads = max(1, num_threads)
+        self._cache_maxsize = max(0, cache_maxsize)
+        faiss.omp_set_num_threads(self._num_threads)
 
     def _user_dir(self, owner_user_id: uuid.UUID) -> Path:
         candidate = (self._root / str(owner_user_id)).resolve()
@@ -135,6 +165,9 @@ class FaissIndexStore:
 
         os.replace(tmp_index, index_path)
         os.replace(tmp_meta, meta_path)
+        cache_key = (str(self._root), str(owner_user_id))
+        with _FAISS_CACHE_GUARD:
+            _FAISS_INDEX_CACHE.pop(cache_key, None)
 
     def add_vectors(
         self,
@@ -162,6 +195,7 @@ class FaissIndexStore:
             namespace="faiss",
             owner_user_id=owner_user_id,
             redis_url=self._redis_url,
+            key_prefix=self._redis_key_prefix,
         ):
             index = self._load_or_init_index(
                 owner_user_id,
@@ -189,6 +223,7 @@ class FaissIndexStore:
             namespace="faiss",
             owner_user_id=owner_user_id,
             redis_url=self._redis_url,
+            key_prefix=self._redis_key_prefix,
         ):
             index_path = self._index_path(owner_user_id)
             meta = self.read_metadata(owner_user_id)
@@ -226,6 +261,7 @@ class FaissIndexStore:
             namespace="faiss",
             owner_user_id=owner_user_id,
             redis_url=self._redis_url,
+            key_prefix=self._redis_key_prefix,
         ):
             index = self._create_empty_index(dimension)
             if faiss_ids and vectors:
@@ -259,7 +295,39 @@ class FaissIndexStore:
 
         self._assert_compatible(meta, provider=provider, model=model, dimension=dimension)
         try:
-            index = faiss.read_index(str(index_path))
+            stat = index_path.stat()
+            cache_key = (str(self._root), str(owner_user_id))
+            index: faiss.Index | None = None
+
+            if self._cache_maxsize > 0:
+                with _FAISS_CACHE_GUARD:
+                    cached = _FAISS_INDEX_CACHE.get(cache_key)
+                    if (
+                        cached is not None
+                        and cached[0] == stat.st_mtime_ns
+                        and cached[1] == stat.st_size
+                        and cached[2] == provider
+                        and cached[3] == model
+                        and cached[4] == dimension
+                    ):
+                        _FAISS_INDEX_CACHE.move_to_end(cache_key)
+                        index = cached[5]
+
+            if index is None:
+                index = faiss.read_index(str(index_path))
+                if self._cache_maxsize > 0:
+                    with _FAISS_CACHE_GUARD:
+                        _FAISS_INDEX_CACHE[cache_key] = (
+                            stat.st_mtime_ns,
+                            stat.st_size,
+                            provider,
+                            model,
+                            dimension,
+                            index,
+                        )
+                        _FAISS_INDEX_CACHE.move_to_end(cache_key)
+                        while len(_FAISS_INDEX_CACHE) > self._cache_maxsize:
+                            _FAISS_INDEX_CACHE.popitem(last=False)
         except Exception as exc:
             raise IndexCompatibilityError(
                 "FAISS index file is corrupted; rebuild required"

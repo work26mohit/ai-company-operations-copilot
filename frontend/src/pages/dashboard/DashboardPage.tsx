@@ -1,27 +1,34 @@
 import { useEffect, useState } from 'react'
-import { CheckCircle2, Lock, Server, Users } from 'lucide-react'
+import { CheckCircle2, Lock, Server, ShieldAlert, Users } from 'lucide-react'
 import { Badge } from '../../components/ui/Badge'
 import { Card } from '../../components/ui/Card'
 import { useAuth } from '../../hooks/useAuth'
 import { authService } from '../../services/auth/authService'
-import type { HealthResponse, User } from '../../types/auth'
+import { securityService } from '../../services/security/securityService'
+import type { HealthResponse, ReadinessResponse, User } from '../../types/auth'
+import type { SecuritySummaryResponse } from '../../types/security'
 import { extractApiErrorMessage } from '../../utils/errors'
 
 const ROADMAP_MODULES = [
   { name: 'Knowledge Base & Hybrid Retrieval', phase: 'Phase 2', status: 'Active' },
   { name: 'LiteLLM & LangGraph Orchestrator', phase: 'Phase 3', status: 'Active' },
-  { name: 'Knowledge Assistant', phase: 'Phase 4', status: 'Planned' },
-  { name: 'Operations Agent & Tool Registry', phase: 'Phase 5', status: 'Planned' },
-  { name: 'Persistent State & Human Approvals', phase: 'Phase 6', status: 'Planned' },
-  { name: 'Research Agent', phase: 'Phase 7', status: 'Planned' },
+  { name: 'Knowledge Assistant', phase: 'Phase 4', status: 'Active' },
+  { name: 'Operations Agent (Read-Only + Approval-Gated Writes)', phase: 'Phase 5 / 6', status: 'Active' },
+  { name: 'Persistent Conversations, Checkpoints & Human Approvals', phase: 'Phase 6', status: 'Active' },
+  { name: 'Multi-Step Research Agent & Web Search', phase: 'Phase 7', status: 'Active' },
+  { name: 'Security, AI Guardrails & Runtime Reliability', phase: 'Phase 8', status: 'Active' },
+  { name: 'Evaluation, Observability & AI Quality Monitoring', phase: 'Phase 9', status: 'Active' },
 ]
 
 export function DashboardPage() {
   const { user } = useAuth()
   const [health, setHealth] = useState<HealthResponse | null>(null)
+  const [readiness, setReadiness] = useState<ReadinessResponse | null>(null)
   const [healthError, setHealthError] = useState<string | null>(null)
   const [users, setUsers] = useState<User[]>([])
   const [usersError, setUsersError] = useState<string | null>(null)
+  const [securitySummary, setSecuritySummary] = useState<SecuritySummaryResponse | null>(null)
+  const [securityError, setSecurityError] = useState<string | null>(null)
   const [isLoading, setIsLoading] = useState(true)
 
   useEffect(() => {
@@ -29,9 +36,13 @@ export function DashboardPage() {
     const loadDashboard = async () => {
       setIsLoading(true)
       try {
-        const healthResult = await authService.getHealth()
+        const [healthResult, readinessResult] = await Promise.all([
+          authService.getHealth(),
+          securityService.getReadiness().catch(() => null),
+        ])
         if (active) {
           setHealth(healthResult)
+          setReadiness(readinessResult)
           setHealthError(null)
         }
       } catch (err) {
@@ -42,10 +53,22 @@ export function DashboardPage() {
 
       if (user?.role === 'admin') {
         try {
-          const directory = await authService.listUsers()
+          const [directory, summary] = await Promise.all([
+            authService.listUsers(),
+            securityService.getSecuritySummary(8).catch((secErr) => {
+              if (active) {
+                setSecurityError(extractApiErrorMessage(secErr, 'Unable to load security summary'))
+              }
+              return null
+            }),
+          ])
           if (active) {
             setUsers(directory.items)
             setUsersError(null)
+            if (summary) {
+              setSecuritySummary(summary)
+              setSecurityError(null)
+            }
           }
         } catch (err) {
           if (active) {
@@ -77,7 +100,7 @@ export function DashboardPage() {
           <Badge variant={user?.role === 'admin' ? 'indigo' : 'emerald'}>
             Role: {user?.role}
           </Badge>
-          <Badge variant="slate">Phase 3 Active</Badge>
+          <Badge variant="slate">Phase 9 Active</Badge>
         </div>
       </div>
 
@@ -162,6 +185,24 @@ export function DashboardPage() {
                   </Badge>
                 </dd>
               </div>
+              {readiness && (
+                <div className="flex items-center justify-between py-2.5">
+                  <dt className="font-medium text-slate-600">AI Runtime Readiness</dt>
+                  <dd>
+                    <Badge
+                      variant={
+                        readiness.status === 'ready'
+                          ? 'emerald'
+                          : readiness.status === 'unavailable'
+                            ? 'rose'
+                            : 'amber'
+                      }
+                    >
+                      {readiness.status}
+                    </Badge>
+                  </dd>
+                </div>
+              )}
             </dl>
           )}
         </Card>
@@ -185,6 +226,95 @@ export function DashboardPage() {
           </ul>
         </Card>
       </div>
+
+      {user?.role === 'admin' && (
+        <Card
+          title="Security Overview (Admin Only)"
+          description="Sanitized 24-hour guardrail, rate-limit, and runtime reliability telemetry via GET /api/v1/security/summary."
+          action={
+            <div className="flex items-center gap-1.5 text-xs font-medium text-indigo-700">
+              <ShieldAlert className="h-4 w-4" />
+              <span>AI Runtime: {securitySummary?.ai_runtime_status ?? readiness?.status ?? 'ready'}</span>
+            </div>
+          }
+        >
+          {securityError ? (
+            <p role="alert" className="text-sm text-rose-600">
+              {securityError}
+            </p>
+          ) : !securitySummary ? (
+            <p className="text-sm text-slate-500">Loading security overview...</p>
+          ) : (
+            <div className="space-y-4">
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                  <p className="text-[11px] font-medium uppercase text-slate-500">Security Events (24h)</p>
+                  <p className="mt-0.5 text-lg font-semibold text-slate-900">
+                    {securitySummary.total_events_24h}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                  <p className="text-[11px] font-medium uppercase text-slate-500">Blocked Requests (24h)</p>
+                  <p className="mt-0.5 text-lg font-semibold text-rose-700">
+                    {securitySummary.blocked_requests_24h}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                  <p className="text-[11px] font-medium uppercase text-slate-500">Rate Limit Hits (24h)</p>
+                  <p className="mt-0.5 text-lg font-semibold text-amber-700">
+                    {securitySummary.rate_limit_events_24h}
+                  </p>
+                </div>
+              </div>
+
+              {securitySummary.recent_events.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No recent security blocks or redactions recorded in the last 24 hours.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 text-[11px] uppercase text-slate-500">
+                      <tr>
+                        <th className="py-1.5 pr-3">Category</th>
+                        <th className="py-1.5 pr-3">Severity</th>
+                        <th className="py-1.5 pr-3">Reason</th>
+                        <th className="py-1.5 pr-3">Outcome</th>
+                        <th className="py-1.5">Time</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {securitySummary.recent_events.map((ev) => (
+                        <tr key={ev.event_id}>
+                          <td className="py-2 pr-3 font-medium text-slate-800">{ev.event_category}</td>
+                          <td className="py-2 pr-3">
+                            <Badge
+                              variant={
+                                ev.severity === 'critical' || ev.severity === 'high'
+                                  ? 'rose'
+                                  : ev.severity === 'medium'
+                                    ? 'amber'
+                                    : 'slate'
+                              }
+                            >
+                              {ev.severity}
+                            </Badge>
+                          </td>
+                          <td className="py-2 pr-3 font-mono text-slate-600">{ev.reason_code}</td>
+                          <td className="py-2 pr-3 text-slate-700">{ev.action_outcome}</td>
+                          <td className="py-2 text-slate-500">
+                            {new Date(ev.created_at).toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </Card>
+      )}
 
       {user?.role === 'admin' && (
         <Card

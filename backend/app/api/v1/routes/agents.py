@@ -2,12 +2,17 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
+from app.db.checkpointer import get_checkpoint_saver
+from app.db.redis import RedisManager, get_redis_manager
 from app.db.session import get_db
-from app.dependencies.auth import require_employee_or_admin
+from app.dependencies.auth import require_employee_or_admin, verify_csrf_if_cookie_present
+from app.dependencies.security import enforce_user_rate_limit
+from app.llm.readiness import AIRuntimeReadinessManager
 from app.models.user import User
 from app.schemas.agent import (
     AgentCapabilitiesResponse,
@@ -27,28 +32,49 @@ router = APIRouter(prefix="/agents", tags=["agents"])
     summary="Return active Phase 3 LLM capabilities and permitted tools",
 )
 async def get_agent_capabilities(
+    request: Request,
     current_user: User = Depends(require_employee_or_admin),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> AgentCapabilitiesResponse:
     """Inspect active models, limits, and safe tools without exposing API keys."""
-    service = AgentExecutionService(db=db, settings=settings)
+    readiness: AIRuntimeReadinessManager | None = getattr(request.app.state, "ai_readiness", None)
+    service = AgentExecutionService(db=db, settings=settings, readiness_manager=readiness)
     return service.get_capabilities(user=current_user)
 
 
 @router.post(
     "/run",
     response_model=AgentRunResponse,
-    summary="Execute the Phase 3 LangGraph workflow for an authenticated user message",
+    summary="Execute the Phase 6 LangGraph workflow with optional conversation and HITL state",
+    dependencies=[Depends(verify_csrf_if_cookie_present)],
 )
 async def run_agent(
     payload: AgentRunRequest,
-    current_user: User = Depends(require_employee_or_admin),
+    request: Request,
+    current_user: User = Depends(
+        enforce_user_rate_limit("agent_run", lambda s: s.rate_limit_agent_per_window)
+    ),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    redis_manager: RedisManager = Depends(get_redis_manager),
 ) -> AgentRunResponse:
-    """Run intent classification, conditional routing, and safe tool calls."""
-    service = AgentExecutionService(db=db, settings=settings)
+    """Run intent classification, persistent memory, conditional routing, and HITL interrupts."""
+    search_http_client = getattr(request.app.state, "tavily_client", None)
+    checkpointer: BaseCheckpointSaver | None = get_checkpoint_saver(request)  # type: ignore[type-arg]
+    readiness: AIRuntimeReadinessManager | None = getattr(request.app.state, "ai_readiness", None)
+    checkpoint_manager = getattr(request.app.state, "checkpoint_manager", None)
+    tracer = getattr(request.app.state, "observability_tracer", None)
+    service = AgentExecutionService(
+        db=db,
+        settings=settings,
+        search_http_client=search_http_client,
+        checkpointer=checkpointer,
+        redis_manager=redis_manager,
+        readiness_manager=readiness,
+        checkpoint_manager=checkpoint_manager,
+        tracer=tracer,
+    )
     return await service.run_agent(user=current_user, payload=payload)
 
 

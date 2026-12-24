@@ -15,7 +15,9 @@ from app.core.security import (
     hash_password,
     hash_refresh_token,
     verify_csrf_tokens,
+    verify_dummy_password,
     verify_password,
+    verify_password_and_update,
 )
 from pydantic import ValidationError
 
@@ -123,3 +125,28 @@ def test_json_log_formatter_redacts_secrets() -> None:
         assert "Bearer [REDACTED]" in formatted["message"]
     finally:
         correlation_id_ctx.reset(token)
+
+
+def test_argon2_upgrade_from_legacy_64mib_parameters_and_lazy_dummy_verify() -> None:
+    from argon2 import PasswordHasher
+
+    legacy_hash = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=4).hash(
+        "LegacyPass123!"
+    )
+    ok_bad, new_bad = verify_password_and_update("WrongPass123!", legacy_hash)
+    assert ok_bad is False
+    assert new_bad is None
+
+    ok_good, new_good = verify_password_and_update("LegacyPass123!", legacy_hash)
+    assert ok_good is True
+    assert new_good is not None
+    assert "m=19456,t=2,p=1" in new_good
+    assert verify_password("LegacyPass123!", new_good) is True
+
+    # Upgraded hash needs no further re-hash
+    ok_again, new_again = verify_password_and_update("LegacyPass123!", new_good)
+    assert ok_again is True
+    assert new_again is None
+
+    # Lazy dummy hash equalization executes without error
+    verify_dummy_password("AnyPassword123!")

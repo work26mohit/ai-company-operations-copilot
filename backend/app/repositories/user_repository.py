@@ -54,11 +54,6 @@ class UserRepository:
         total_result = await self._db.execute(total_stmt)
         total = int(total_result.scalar_one())
 
-        items_stmt = (
-            select(User)
-            .order_by(User.created_at.desc())
-            .limit(limit)
-            .offset(offset)
-        )
+        items_stmt = select(User).order_by(User.created_at.desc()).limit(limit).offset(offset)
         items_result = await self._db.execute(items_stmt)
         return list(items_result.scalars().all()), total

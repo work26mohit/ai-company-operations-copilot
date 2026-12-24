@@ -58,9 +58,7 @@ async def test_database_unique_email_and_foreign_key_integrity(db_session: Async
     db_session.add(valid_token)
     await db_session.commit()
 
-    persisted_user = (
-        await db_session.execute(select(User).where(User.id == user_id))
-    ).scalar_one()
+    persisted_user = (await db_session.execute(select(User).where(User.id == user_id))).scalar_one()
     await db_session.delete(persisted_user)
     await db_session.commit()
 

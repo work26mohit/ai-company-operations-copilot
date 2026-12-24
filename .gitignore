@@ -26,8 +26,10 @@ frontend/dist/
 frontend/.vite/
 *.local
 
-# Local runtime data & indexes
+# Local runtime data, indexes & backups
 data/
+backups/
+recovered_documents/
 logs/
 *.log
 *.sqlite

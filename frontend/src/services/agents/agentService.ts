@@ -12,8 +12,11 @@ export const agentService = {
     return response.data
   },
 
-  async runAgent(message: string): Promise<AgentRunResponse> {
-    const response = await apiClient.post<AgentRunResponse>('/agents/run', { message }, { timeout: 65000 })
+  async runAgent(message: string, conversationId?: string | null): Promise<AgentRunResponse> {
+    const payload = conversationId ? { message, conversation_id: conversationId } : { message }
+    const response = await apiClient.post<AgentRunResponse>('/agents/run', payload, {
+      timeout: 130000,
+    })
     return response.data
   },
 

@@ -1,6 +1,8 @@
 """Authentication business logic service."""
 
+import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.exc import IntegrityError
@@ -14,7 +16,7 @@ from app.core.security import (
     hash_password,
     hash_refresh_token,
     verify_dummy_password,
-    verify_password,
+    verify_password_and_update,
 )
 from app.models.user import User, UserRole
 from app.repositories.refresh_token_repository import RefreshTokenRepository
@@ -41,7 +43,7 @@ class AuthService:
         if existing is not None:
             raise ConflictError("An account with this email already exists")
 
-        password_hash = hash_password(payload.password)
+        password_hash = await asyncio.to_thread(hash_password, payload.password)
         try:
             user = await self._user_repo.create(
                 email=normalized_email,
@@ -62,10 +64,13 @@ class AuthService:
         """Authenticate credentials and issue access + refresh tokens."""
         user = await self._user_repo.get_by_email(payload.email)
         if user is None:
-            verify_dummy_password(payload.password)
+            await asyncio.to_thread(verify_dummy_password, payload.password)
             raise AuthenticationError("Invalid email or password")
 
-        if not verify_password(payload.password, user.hashed_password):
+        verified, updated_hash = await asyncio.to_thread(
+            verify_password_and_update, payload.password, user.hashed_password
+        )
+        if not verified:
             logger.warning("Failed login attempt", extra={"user_id": str(user.id)})
             raise AuthenticationError("Invalid email or password")
 
@@ -73,12 +78,22 @@ class AuthService:
             logger.warning("Inactive user login rejected", extra={"user_id": str(user.id)})
             raise AuthenticationError("User account is inactive")
 
+        if updated_hash is not None:
+            user.hashed_password = updated_hash
+            await self._db.flush()
+            await self._db.refresh(user)
+
         auth_response, raw_refresh_token = await self._issue_session_tokens(user)
         await self._db.commit()
         logger.info("User logged in", extra={"user_id": str(user.id), "role": user.role.value})
         return auth_response, raw_refresh_token
 
-    async def refresh_session(self, raw_refresh_token: str | None) -> tuple[AuthResponse, str]:
+    async def refresh_session(
+        self,
+        raw_refresh_token: str | None,
+        *,
+        is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    ) -> tuple[AuthResponse, str]:
         """Validate and rotate a refresh token with reuse detection."""
         if not raw_refresh_token:
             raise AuthenticationError("Missing refresh token")
@@ -105,21 +120,33 @@ class AuthService:
             expires_at = expires_at.replace(tzinfo=UTC)
 
         if expires_at <= now:
+            await self._abort_if_disconnected(is_disconnected)
             await self._refresh_repo.revoke(record, revoked_at=now)
             await self._db.commit()
             raise AuthenticationError("Refresh token has expired")
 
         user = await self._user_repo.get_by_id(record.user_id)
         if user is None or not user.is_active:
+            await self._abort_if_disconnected(is_disconnected)
             await self._refresh_repo.revoke(record, revoked_at=now)
             await self._db.commit()
             raise AuthenticationError("User account is inactive")
 
+        await self._abort_if_disconnected(is_disconnected)
         await self._refresh_repo.revoke(record, revoked_at=now)
         auth_response, new_raw_refresh = await self._issue_session_tokens(user)
         await self._db.commit()
         logger.info("Refreshed user session", extra={"user_id": str(user.id)})
         return auth_response, new_raw_refresh
+
+    async def _abort_if_disconnected(
+        self,
+        is_disconnected: Callable[[], Awaitable[bool]] | None,
+    ) -> None:
+        """Roll back without rotating or revoking if the client already disconnected."""
+        if is_disconnected is not None and await is_disconnected():
+            await self._db.rollback()
+            raise AuthenticationError("Client disconnected before session rotation")
 
     async def logout(self, raw_refresh_token: str | None) -> None:
         """Revoke the active refresh token on logout."""

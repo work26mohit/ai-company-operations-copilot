@@ -71,12 +71,35 @@ async def test_capabilities_endpoint_returns_phase3_tools_and_models(client: Asy
     )
     assert res.status_code == 200
     body = res.json()
-    assert body["active_phase"] == "Phase 3"
+    assert body["active_phase"] == "Phase 7"
     assert body["primary_model"] == "gemini/gemini-2.5-flash"
     assert body["primary_configured"] is True
+    assert {"general", "knowledge", "operations"}.issubset(set(body["supported_intents"]))
+    assert "research" in body["supported_intents"] or body["unavailable_future_intents"] == [
+        "research"
+    ]
+    assert "research_max_search_calls" in body["limits"]
+    assert "knowledge_retrieval_top_k" in body["limits"]
+    assert "approval_expiration_hours" in body["limits"]
     assert "dummy-gemini-key" not in str(body)
     tool_names = {t["name"] for t in body["available_tools"]}
-    assert tool_names == {"calculate", "get_current_datetime", "get_platform_capabilities"}
+    by_name = {t["name"]: t for t in body["available_tools"]}
+    assert by_name["request_refund"]["action_classification"] == "approval_required"
+    assert by_name["create_support_ticket"]["action_classification"] == "approval_required"
+    assert by_name["get_order"]["action_classification"] == "read_only"
+    assert {
+        "calculate",
+        "get_current_datetime",
+        "get_platform_capabilities",
+        "get_customer",
+        "search_customers",
+        "get_order",
+        "list_customer_orders",
+        "get_invoice",
+        "get_payment_status",
+        "get_support_ticket",
+        "check_refund_eligibility",
+    }.issubset(tool_names)
 
 
 @pytest.mark.asyncio
@@ -252,12 +275,7 @@ async def test_agent_run_executes_tool_passes_result_and_persists_telemetry(
 @pytest.mark.parametrize(
     ("intent", "expected_fragment"),
     [
-        (IntentType.KNOWLEDGE, "Knowledge Assistant Q&A agent is planned for Phase 4"),
-        (
-            IntentType.OPERATIONS,
-            "Operations Agent and business action tools are planned for Phase 5",
-        ),
-        (IntentType.RESEARCH, "Research Agent is planned for Phase 7"),
+        (IntentType.UNSUPPORTED, "unsupported or restricted operation"),
     ],
 )
 async def test_agent_run_handles_future_phase_intents_without_fabrication(
@@ -296,3 +314,77 @@ async def test_agent_run_handles_future_phase_intents_without_fabrication(
     assert body["detected_intent"] == intent.value
     assert expected_fragment in body["final_response"]
     chat_spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_agent_run_marks_limit_reached_as_failed_without_fabricating_usage(
+    client: AsyncClient,
+    db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _override_ai_settings(client, agent_max_tool_calls=1, agent_max_steps=8)
+    token = await _register_and_login(client, email="limitcheck@company.com")
+
+    monkeypatch.setattr(
+        LiteLLMGateway,
+        "ainvoke_structured",
+        AsyncMock(
+            return_value=StructuredCompletionResult(
+                parsed=IntentClassification(
+                    intent=IntentType.GENERAL, confidence=0.9, reason="General."
+                ),
+                provider="gemini",
+                model="gemini/gemini-2.5-flash",
+                fallback_used=False,
+                token_usage=TokenUsage(None, None, None),
+                duration_ms=8,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        LiteLLMGateway,
+        "ainvoke_chat",
+        AsyncMock(
+            return_value=ChatCompletionResult(
+                message=AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "t1",
+                            "name": "calculate",
+                            "args": {"operation": "add", "a": 1, "b": 1},
+                        },
+                        {
+                            "id": "t2",
+                            "name": "calculate",
+                            "args": {"operation": "add", "a": 2, "b": 2},
+                        },
+                    ],
+                ),
+                provider="gemini",
+                model="gemini/gemini-2.5-flash",
+                fallback_used=False,
+                token_usage=TokenUsage(None, None, None),
+                duration_ms=10,
+            )
+        ),
+    )
+
+    res = await client.post(
+        "/api/v1/agents/run",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"message": "Run two tools in one turn"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["execution_status"] == "failed"
+    assert "budget" in body["final_response"].lower() or "limit" in body["final_response"].lower()
+    assert body["token_usage"]["total_tokens"] is None
+    assert [t["status"] for t in body["tool_executions"]] == ["completed", "denied"]
+
+    factory = async_sessionmaker(bind=db_engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as session:
+        run_row = (await session.execute(select(AgentRun))).scalar_one()
+        assert run_row.execution_status == "failed"
+        assert run_row.safe_error_category == "max_tool_calls_exceeded"
+        assert run_row.total_tokens is None

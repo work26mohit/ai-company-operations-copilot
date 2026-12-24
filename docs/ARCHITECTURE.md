@@ -1,6 +1,6 @@
 # Architecture & Design Specification
 
-> **Status:** Phases 1, 2, 2.1, and 3 implemented (Auth, Knowledge Ingestion/Retrieval, LiteLLM Gateway, LangGraph Foundation & Telemetry, AI Assistant UI). Phases 4–10 remain **Planned**.  
+> **Status:** Phases 1, 2, 2.1, 3, 3.1, 3.2, 4, 5, 6, 6.1, and 7 implemented (Auth, Knowledge Ingestion/Retrieval, LiteLLM Gateway, LangGraph Foundation & Telemetry, Knowledge Assistant RAG with Citations, Business Operations Agent with Read-Only Lookups & Approval-Gated Writes, Persistent Checkpointed Memory & HITL Approvals, and Multi-Step Research Agent with Tavily Web Search). Phases 8–10 remain **Planned**.  
 > See [`docs/API.md`](API.md), [`docs/DATABASE.md`](DATABASE.md), [`docs/SECURITY.md`](SECURITY.md), and [`docs/DECISIONS.md`](DECISIONS.md) for current implemented specifications.
 
 ---
@@ -50,7 +50,7 @@ Microservices are explicitly avoided at this stage because a single-EC2 modular 
 
 ### Agentic Orchestration & LLM Gateway
 11. **LiteLLM Gateway (`langchain-litellm`)**
-    - Unified `ChatLiteLLM` / `ChatLiteLLMRouter` interface supporting Google Gemini (default primary), Groq (fast inference / fallback), and optional Amazon Bedrock or OpenAI. Centralizes timeouts, token limits, and model-routing profiles (`fast`, `reasoning`, `eval`).
+    - Unified `ChatLiteLLM` gateway (`app/llm/gateway.py`) supporting Google Gemini (`gemini/gemini-3.5-flash-lite` primary), Groq (`groq/openai/gpt-oss-20b` fast fallback), and optional future providers. Enforces single-layer bounded retries (`LLM_MAX_RETRIES=1`), shared workflow `deadline_monotonic` budgeting (`LLM_REQUEST_TIMEOUT_SECONDS=15` primary cap when fallback is active, fallback time reserve, and `asyncio.to_thread` Argon2id + staggered LiteLLM/tiktoken prewarm so startup and auth remain non-blocking), and executor cancellation cleanup for orphaned internal provider coroutines.
 12. **LangGraph Orchestration**
     - Typed `TypedDict` / Pydantic `CopilotState` with explicit node functions, conditional routing edges (supervisor/intent router), `recursion_limit` caps, per-node retry policies, and structured outputs (`with_structured_output`).
 13. **Knowledge Assistant**
@@ -107,7 +107,56 @@ sequenceDiagram
     API-->>UI: Structured response (no hidden CoT)
 ```
 
-### Synchronous vs. Asynchronous Boundaries
+### Synchronous vs. Asynchronous Boundaries & Phase 6 LangGraph + HITL Routing
+
+```mermaid
+flowchart LR
+    V["validate_input"] --> C["classify_intent"]
+    C -->|general| GR["generate_response"]
+    GR -->|tool_calls| ET["execute_tools"]
+    ET --> GR
+    GR -->|done| FF["format_final_response"]
+    C -->|knowledge| PQ["prepare_knowledge_query"]
+    PQ --> RK["retrieve_knowledge_evidence"]
+    RK -->|has evidence| VE["validate_retrieved_evidence"]
+    RK -->|no docs / empty| IE["handle_insufficient_evidence"]
+    VE -->|sufficient| GG["generate_grounded_answer"]
+    VE -->|not sufficient| IE
+    GG -->|insufficient| IE
+    GG -->|answered / partial| VC["validate_citations (DB ownership + EV-N check)"]
+    VC -->|valid| FF
+    VC -->|invalid / unverified| IE
+    C -->|operations| OA["operations_agent (8 read + 2 approval tools)"]
+    OA -->|read_only tool| OE["operations_execute_tools (ToolExecutionContext + untrusted wrap)"]
+    OE --> OA
+    OA -->|approval_required tool| VAP["validate_action_proposal"]
+    VAP -->|invalid| FF
+    VAP -->|valid| PAR["prepare_approval_request (commit DB pending)"]
+    PAR --> AHA["await_human_approval (interrupt)"]
+    AHA -->|Command resume| VAD["validate_approval_decision"]
+    VAD -->|reject / cancel / expire| FAR["format_action_result"]
+    VAD -->|approve| RBA["revalidate_business_action (live DB check)"]
+    RBA -->|invalid| FAR
+    RBA -->|valid| EAA["execute_approved_action (FOR UPDATE + source_approval_id)"]
+    EAA --> FAR
+    FAR --> FF
+    OA -->|done| VO["validate_operations_response (ref resolution + mutation guard)"]
+    VO --> FF
+    C -->|research| IR["initialize_research (prior report check)"]
+    IR --> PR["plan_research (ResearchPlan)"]
+    PR --> VRP["validate_research_plan (PII/secret block)"]
+    VRP -->|followup| ARF["answer_research_followup (0 searches)"]
+    ARF --> FF
+    VRP -->|search| ERS["execute_research_searches (Tavily basic <=2 concurrent)"]
+    ERS --> NRE["normalize_research_evidence (canonical URL dedup SRC-1..N)"]
+    NRE --> AEC["assess_evidence_coverage"]
+    AEC -->|continue < max_iter| RSQ["refine_search_queries"]
+    RSQ --> ERS
+    AEC -->|synthesize| GRR["generate_research_report"]
+    GRR --> VRC["validate_research_citations"]
+    VRC --> FF
+    C -->|unsupported| UI["handle_unavailable_intent"]
+```
 
 | Operation | Mode | Rationale |
 |---|---|---|
@@ -152,9 +201,10 @@ ai-company-operations-copilot/
 │   │   ├── repositories/           # Focused DB query classes (user, doc, conversation, approval, audit)
 │   │   ├── services/               # Business logic (auth, ingestion, approval, research, evaluation)
 │   │   ├── retrieval/              # Chunking, embeddings, FAISS store, BM25 store, RRF fusion, reranker
-│   │   ├── agents/                 # LangGraph state, nodes, edges, supervisor, sub-agents
+│   │   ├── llm/                    # LiteLLM gateway & AIRuntimeReadinessManager (Phases 3, 8)
+│   │   ├── agents/                 # LangGraph state, nodes, edges, research, memory
 │   │   ├── tools/                  # Explicit controlled tool registry & Pydantic-validated tools
-│   │   ├── guardrails/             # Prompt-injection checks, PII redaction, output validation (Phase 8)
+│   │   ├── security/               # Guardrails, PII/Luhn redaction, rate limits, security audit (Phase 8)
 │   │   ├── evaluation/             # Ragas datasets, runner, metric mapping (Phase 9)
 │   │   └── observability/          # Langfuse callbacks/helpers & CloudWatch structured logger (Phase 9)
 │   └── tests/
@@ -200,7 +250,7 @@ ai-company-operations-copilot/
 | `research_reports` | **Yes** | Structured Research Agent outputs & sources | `id` (UUID PK), `user_id` (FK), `conversation_id` (FK nullable), `agent_run_id` (FK), `topic`, `status`, `report_markdown`, `sources_json`, `created_at` | `N:1 -> users.id`, `agent_runs.id` | `INDEX(user_id, created_at DESC)` |
 | `evaluation_runs` | **Yes** (Phase 9) | Batch Ragas evaluation run summaries | `id` (UUID PK), `triggered_by_user_id` (FK), `dataset_name`, `model_config_json`, `aggregate_scores_json`, `status`, `langfuse_experiment_id`, `created_at`, `finished_at` | `N:1 -> users.id`; `1:N -> evaluation_results` | `INDEX(created_at DESC)` |
 | `evaluation_results` | **Yes** (Phase 9) | Per-sample Ragas metric breakdown | `id` (UUID PK), `evaluation_run_id` (FK), `sample_id`, `question`, `scores_json`, `notes`, `created_at` | `N:1 -> evaluation_runs.id` (`ON DELETE CASCADE`) | `INDEX(evaluation_run_id)` |
-| `audit_logs` | **Yes** | Security & compliance event stream (auth, RBAC denials, uploads, approvals, PII flags) | `id` (UUID PK), `actor_user_id` (FK nullable), `event_type`, `resource_type`, `resource_id`, `ip_address`, `outcome` (`allow`/`deny`/`error`), `details_json`, `created_at` | `N:1 -> users.id` (`SET NULL`) | `INDEX(event_type, created_at DESC)`, `INDEX(actor_user_id, created_at DESC)` |
+| `security_events` | **Yes** (Phase 8) | Sanitized security, guardrail, rate-limit, and runtime audit events | `id`, `event_id`, `request_id`, `agent_run_id`, `user_id`, `event_category`, `severity`, `policy_id`, `reason_code`, `action_outcome`, `route_path`, `duration_ms`, `created_at` | `N:1 -> users.id` (`SET NULL`), `agent_runs.id` (`SET NULL`) | `UNIQUE(event_id)`, `INDEX(created_at DESC)`, `INDEX(event_category, created_at DESC)` |
 
 ---
 
@@ -231,4 +281,6 @@ Before production multi-user scaling in Phases 8–10, address these explicitly 
 2. **Task-Level Batch Checkpoint Recovery (Phase 2.1):** Within-task retries preserve previously embedded batches, but if a Celery worker restarts mid-document or hits `SoftTimeLimitExceeded`, a fresh task retry re-embeds the document from chunk 0. Persist per-batch embedding progress or checkpoint chunk ranges before production ingestion scaling.
 3. **Crash Consistency Between DB & Local Index Files (Phase 2.1):** Atomic `os.replace()` + rollback compensation protect common failures, but a hard `SIGKILL` / power loss between PostgreSQL commit and FAISS/BM25 disk swap still requires calling `POST /api/v1/documents/reindex` (or introducing a two-phase index sync reconciler).
 4. **Processing Lease Renewal / Heartbeat (Phase 2.1):** Stale `processing` recovery (`STALE_PROCESSING_TIMEOUT_MINUTES`) reclaims orphaned documents by `updated_at` age; very large documents on slow quotas should periodically renew a lease heartbeat column/key while actively making progress.
-5. **Phase 3 Stateless Scope & Redis API Rate Limiting:** Phase 3 agent runs are single-turn without `AsyncPostgresSaver` persistence (Phase 6) and without Redis per-user request throttling (Phase 8).
+5. **Stateless Scope & Phase 6 Preparation:** Phase 3–5 agent runs remain single-turn without `AsyncPostgresSaver` persistence or HITL `interrupt()` approvals (Phase 6), and without Redis per-user request throttling (Phase 8). Phase 5's `ToolExecutionContext`, `RefundEligibilityService`, and `BusinessRepository` are ready for Phase 6 write-approval gating without schema rewrites.
+6. **Semantic Faithfulness Evaluation (Phase 4):** Deterministic citation validation proves source provenance against verified retrieved chunks and PostgreSQL ownership, while full semantic claim faithfulness evaluation is deferred to Phase 9 Ragas.
+7. **Organization Multi-Tenancy Limitation (Phase 5):** MVP business records enforce per-user `owner_user_id` isolation for employees and explicit platform-wide read oversight for admins; multi-team organization memberships would introduce an `organizations` table later if needed.
