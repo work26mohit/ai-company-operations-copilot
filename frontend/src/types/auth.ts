@@ -28,6 +28,10 @@ export interface AuthResponse {
   user: User
 }
 
+export interface AuthConfigResponse {
+  public_registration_enabled: boolean
+}
+
 export interface UserListResponse {
   items: User[]
   total: number

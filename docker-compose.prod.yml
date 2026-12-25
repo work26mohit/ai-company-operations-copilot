@@ -1,0 +1,220 @@
+name: ${COMPOSE_PROJECT_NAME:-copilot_prod}
+
+x-prod-logging: &prod-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    stop_grace_period: 20s
+    cpus: 0.75
+    mem_limit: 512m
+    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "max_connections=50"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:?Set POSTGRES_APP_USER}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/init-roles.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
+    expose:
+      - "5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    logging: *prod-logging
+    networks:
+      - copilot_prod_net
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    stop_grace_period: 15s
+    cpus: 0.25
+    mem_limit: 256m
+    entrypoint: ["sh", "/etc/copilot/redis-entrypoint.sh"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-192mb}
+    volumes:
+      - redisdata:/data
+      - ./deploy/redis/entrypoint.sh:/etc/copilot/redis-entrypoint.sh:ro
+    expose:
+      - "6379"
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    logging: *prod-logging
+    networks:
+      - copilot_prod_net
+
+  backend:
+    init: true
+    image: copilot-prod-app:${APP_IMAGE_TAG:-latest}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: runtime
+    restart: unless-stopped
+    stop_grace_period: 15s
+    cpus: 1.5
+    mem_limit: 1024m
+    command:
+      [
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--workers",
+        "1",
+        "--timeout-graceful-shutdown",
+        "5",
+      ]
+    env_file:
+      - ${PROD_ENV_FILE:-.env.production}
+    environment:
+      DATA_DIR: /app/data
+      OMP_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      OPENBLAS_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      MKL_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      NUMEXPR_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      VECLIB_MAXIMUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    volumes:
+      - copilot_data:/app/data
+    expose:
+      - "8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5)",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 4
+      start_period: 90s
+    logging: *prod-logging
+    networks:
+      - copilot_prod_net
+
+  worker:
+    init: true
+    image: copilot-prod-app:${APP_IMAGE_TAG:-latest}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: runtime
+    restart: unless-stopped
+    stop_grace_period: 30s
+    cpus: 1.0
+    mem_limit: 768m
+    command:
+      [
+        "celery",
+        "-A",
+        "app.workers.celery_app:celery_app",
+        "worker",
+        "--loglevel=info",
+        "--concurrency=${CELERY_WORKER_CONCURRENCY:-1}",
+        "--max-tasks-per-child=${CELERY_WORKER_MAX_TASKS_PER_CHILD:-25}",
+      ]
+    env_file:
+      - ${PROD_ENV_FILE:-.env.production}
+    environment:
+      DATA_DIR: /app/data
+      OMP_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      OPENBLAS_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      MKL_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      NUMEXPR_NUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      VECLIB_MAXIMUM_THREADS: ${FAISS_NUM_THREADS:-1}
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    volumes:
+      - copilot_data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from pathlib import Path; import os, redis; client = redis.from_url(os.environ['REDIS_URL'], socket_timeout=2); assert client.ping(); client.close(); assert any(b'celery' in p.read_bytes() for p in Path('/proc').glob('[0-9]*/cmdline'))",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 4
+      start_period: 30s
+    logging: *prod-logging
+    networks:
+      - copilot_prod_net
+
+  proxy:
+    init: true
+    image: copilot-prod-proxy:${APP_IMAGE_TAG:-latest}
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.prod
+      args:
+        VITE_API_BASE_URL: /api/v1
+        VITE_APP_TITLE: ${VITE_APP_TITLE:-AI Company Operations Copilot}
+    restart: unless-stopped
+    stop_grace_period: 15s
+    cpus: 0.25
+    mem_limit: 128m
+    volumes:
+      - ${CADDYFILE_PATH:-./deploy/Caddyfile}:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    ports:
+      - "${PROD_HTTP_BIND:-80}:80"
+      - "${PROD_HTTPS_BIND:-443}:443"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 4
+      start_period: 15s
+    logging: *prod-logging
+    networks:
+      copilot_prod_net:
+        ipv4_address: ${PROD_PROXY_IP:-172.28.0.10}
+
+volumes:
+  pgdata:
+  redisdata:
+  copilot_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  copilot_prod_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${PROD_DOCKER_SUBNET:-172.28.0.0/24}

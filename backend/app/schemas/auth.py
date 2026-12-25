@@ -50,3 +50,9 @@ class AuthResponse(BaseModel):
     token_type: str = "bearer"  # noqa: S105
     expires_in: int
     user: UserRead
+
+
+class AuthConfigResponse(BaseModel):
+    """Public authentication policy configuration exposed to UI routes."""
+
+    public_registration_enabled: bool

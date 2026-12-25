@@ -39,11 +39,15 @@ _BEARER_PATTERN = re.compile(r"(Bearer\s+)[A-Za-z0-9\-_\.]+", re.IGNORECASE)
 _API_KEY_TOKEN_PATTERN = re.compile(
     r"(?:AIza[0-9A-Za-z\-_]{20,}|tvly-[0-9A-Za-z\-_]{16,}|gsk_[0-9A-Za-z\-_]{16,}|sk-[0-9A-Za-z\-_]{16,})"
 )
+_URL_PASSWORD_PATTERN = re.compile(
+    r"((?:postgres(?:ql)?(?:\+psycopg)?|rediss?)://[^:/\s]*:)[^@\s]+(@)"
+)
 
 
 def sanitize_log_text(text: str) -> str:
-    """Scrub bearer tokens and API key patterns from text."""
+    """Scrub bearer tokens, URL credentials, and API key patterns from text."""
     redacted = _BEARER_PATTERN.sub(r"\1[REDACTED]", text)
+    redacted = _URL_PASSWORD_PATTERN.sub(r"\1[REDACTED]\2", redacted)
     return _API_KEY_TOKEN_PATTERN.sub("[REDACTED_API_KEY]", redacted)
 
 

@@ -4,11 +4,12 @@ from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
+from app.core.exceptions import AuthorizationError
 from app.core.security import generate_csrf_token
 from app.db.session import get_db
 from app.dependencies.auth import verify_csrf_for_cookie_auth
 from app.dependencies.security import enforce_public_rate_limit
-from app.schemas.auth import AuthResponse, LoginRequest, RegisterRequest
+from app.schemas.auth import AuthConfigResponse, AuthResponse, LoginRequest, RegisterRequest
 from app.schemas.common import MessageResponse
 from app.schemas.user import UserRead
 from app.services.auth_service import AuthService
@@ -63,6 +64,20 @@ def _clear_auth_cookies(*, response: Response, settings: Settings) -> None:
     )
 
 
+@router.get(
+    "/config",
+    response_model=AuthConfigResponse,
+    summary="Read public authentication policy flags",
+)
+async def get_auth_config(
+    settings: Settings = Depends(get_settings),
+) -> AuthConfigResponse:
+    """Expose non-secret auth UI flags such as public registration availability."""
+    return AuthConfigResponse(
+        public_registration_enabled=settings.is_public_registration_allowed,
+    )
+
+
 @router.post(
     "/register",
     response_model=UserRead,
@@ -77,7 +92,12 @@ async def register(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> UserRead:
-    """Public registration always provisions a standard employee account."""
+    """Public registration always provisions a standard employee account when enabled."""
+    if not settings.is_public_registration_allowed:
+        raise AuthorizationError(
+            "Public registration is disabled in this environment.",
+            error_code="registration_disabled",
+        )
     service = AuthService(db, settings)
     return await service.register_employee(payload)
 

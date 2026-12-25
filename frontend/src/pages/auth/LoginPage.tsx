@@ -1,10 +1,11 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { ShieldCheck } from 'lucide-react'
 import { Button } from '../../components/ui/Button'
 import { Input } from '../../components/ui/Input'
 import { useToast } from '../../context/ToastContext'
 import { useAuth } from '../../hooks/useAuth'
+import { authService } from '../../services/auth/authService'
 import { extractApiErrorMessage } from '../../utils/errors'
 
 interface LoginErrors {
@@ -18,12 +19,33 @@ export function LoginPage() {
   const [password, setPassword] = useState('')
   const [errors, setErrors] = useState<LoginErrors>({})
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const [publicRegistrationEnabled, setPublicRegistrationEnabled] = useState<boolean | null>(null)
 
   const { login } = useAuth()
   const { showToast } = useToast()
   const navigate = useNavigate()
   const location = useLocation()
   const redirectTarget = (location.state as { from?: string } | null)?.from || '/dashboard'
+
+  useEffect(() => {
+    let active = true
+    const loadConfig = async () => {
+      try {
+        if (typeof authService.getAuthConfig !== 'function') {
+          if (active) setPublicRegistrationEnabled(true)
+          return
+        }
+        const cfg = await authService.getAuthConfig()
+        if (active) setPublicRegistrationEnabled(Boolean(cfg.public_registration_enabled))
+      } catch {
+        if (active) setPublicRegistrationEnabled(false)
+      }
+    }
+    void loadConfig()
+    return () => {
+      active = false
+    }
+  }, [])
 
   const validate = (): LoginErrors => {
     const next: LoginErrors = {}
@@ -110,12 +132,19 @@ export function LoginPage() {
           </Button>
         </form>
 
-        <p className="mt-6 text-center text-sm text-slate-600">
-          Need an employee account?{' '}
-          <Link to="/register" className="font-semibold text-indigo-600 hover:text-indigo-700">
-            Create an account
-          </Link>
-        </p>
+        {publicRegistrationEnabled === true && (
+          <p className="mt-6 text-center text-sm text-slate-600">
+            Need an employee account?{' '}
+            <Link to="/register" className="font-semibold text-indigo-600 hover:text-indigo-700">
+              Create an account
+            </Link>
+          </p>
+        )}
+        {publicRegistrationEnabled === false && (
+          <p className="mt-6 text-center text-xs text-slate-500">
+            Self-service registration is disabled. Sign in with an administrator-issued account.
+          </p>
+        )}
       </div>
     </div>
   )

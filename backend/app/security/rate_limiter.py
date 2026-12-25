@@ -128,34 +128,47 @@ def _hash_subject(raw_subject: str) -> str:
     return hashlib.sha256(raw_subject.encode("utf-8")).hexdigest()[:24]
 
 
+def _is_trusted_proxy_ip(raw_ip: str, trusted_entries: list[str]) -> bool:
+    """Return True if raw_ip matches an explicitly configured trusted proxy IP or CIDR."""
+    try:
+        addr = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    for entry in trusted_entries:
+        try:
+            if "/" in entry:
+                if addr in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif addr == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def resolve_client_ip(request: Request, settings: Settings) -> str:
-    """Extract client IP safely without blindly trusting spoofable X-Forwarded-For headers."""
+    """Extract client IP from rightmost untrusted X-Forwarded-For hop of a trusted proxy."""
     peer_ip = request.client.host if request.client and request.client.host else "unknown"
     if not settings.trust_proxy_headers or not settings.trusted_proxy_ips:
         return peer_ip
 
-    is_trusted_peer = False
-    try:
-        peer_addr = ipaddress.ip_address(peer_ip)
-        for entry in settings.trusted_proxy_ips:
-            if "/" in entry:
-                if peer_addr in ipaddress.ip_network(entry, strict=False):
-                    is_trusted_peer = True
-                    break
-            elif peer_ip == entry:
-                is_trusted_peer = True
-                break
-    except ValueError:
-        is_trusted_peer = peer_ip in settings.trusted_proxy_ips
-
-    if not is_trusted_peer:
+    if not _is_trusted_proxy_ip(peer_ip, settings.trusted_proxy_ips):
         return peer_ip
 
     forwarded = request.headers.get("x-forwarded-for") or ""
-    if forwarded:
-        first_hop = forwarded.split(",", 1)[0].strip()
-        if first_hop:
-            return first_hop
+    if not forwarded.strip():
+        return peer_ip
+
+    # Walk right-to-left so spoofed leftmost client headers cannot override the real peer hop.
+    hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+    for hop in reversed(hops):
+        try:
+            parsed = ipaddress.ip_address(hop)
+        except ValueError:
+            return peer_ip
+        normalized = str(parsed)
+        if not _is_trusted_proxy_ip(normalized, settings.trusted_proxy_ips):
+            return normalized
     return peer_ip
 
 

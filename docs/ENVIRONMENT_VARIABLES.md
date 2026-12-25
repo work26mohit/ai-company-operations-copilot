@@ -31,7 +31,8 @@
 | `JWT_ALGORITHM` | No | `HS256` | Backend | JWT signing algorithm |
 | `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | No | `15` | Backend | Short-lived access token TTL (`ACCESS_TOKEN_EXPIRE_MINUTES` also accepted as alias) |
 | `JWT_REFRESH_TOKEN_EXPIRE_DAYS` | No | `7` | Backend | Stateful refresh token TTL in PostgreSQL (`REFRESH_TOKEN_EXPIRE_DAYS` also accepted as alias) |
-| `COOKIE_SECURE` | No | `false` (`true` in prod) | Backend | Enforces HTTPS-only auth/CSRF cookies |
+| `COOKIE_SECURE` | No | `false` (`true` in prod) | Backend | Enforces HTTPS-only auth/CSRF cookies (`COOKIE_SECURE=false` rejected in prod) |
+| `ALLOW_PUBLIC_REGISTRATION` | No | `true` (`false` in prod) | Backend | Enables/disables `POST /api/v1/auth/register` (`403 registration_disabled` & UI hidden when `false`) |
 | `INITIAL_ADMIN_EMAIL` | CLI only | `admin@example.com` | Backend CLI | Email used by `python -m app.cli.create_admin` |
 | `INITIAL_ADMIN_FULL_NAME` | CLI only | `Platform Administrator` | Backend CLI | Display name for initial admin |
 | `INITIAL_ADMIN_PASSWORD` | CLI only | `CHANGE_ME_INITIAL_ADMIN_PASSWORD` | Backend CLI | Password for initial admin bootstrap (min 8 chars, letters & digits) |
@@ -40,8 +41,11 @@
 | Variable | Required | Default / Placeholder | Scope | Description |
 |---|---|---|---|---|
 | `POSTGRES_DB` | Yes (Compose) | `copilot_db` | Compose | PostgreSQL database name |
-| `POSTGRES_USER` | Yes (Compose) | `copilot` | Compose | PostgreSQL user |
-| `POSTGRES_PASSWORD` | **Yes (Compose)** | `CHANGE_ME_DB_PASSWORD` | Compose | PostgreSQL password (required by `docker-compose.yml`) |
+| `POSTGRES_USER` | Yes (Compose) | `copilot` | Compose | PostgreSQL owner/migration user (`copilot_admin` in `.env.production.example`) |
+| `POSTGRES_PASSWORD` | **Yes (Compose)** | `CHANGE_ME_DB_PASSWORD` | Compose | PostgreSQL owner password (required by `docker-compose.yml` & `docker-compose.prod.yml`) |
+| `POSTGRES_APP_USER` | Yes (`prod`) | `copilot_app` | Compose (`prod`) | Non-superuser runtime PostgreSQL role (`NOSUPERUSER NOCREATEDB NOCREATEROLE`) |
+| `POSTGRES_APP_PASSWORD` | **Yes (`prod`)** | `CHANGE_ME_STRONG_POSTGRES_APP_PASSWORD` | Compose (`prod`) | Password for runtime role `POSTGRES_APP_USER` |
+| `REDIS_PASSWORD` | **Yes (`prod`)** | `CHANGE_ME_STRONG_REDIS_PASSWORD` | Compose (`prod`) | Required by `deploy/redis/entrypoint.sh`; must match URL-encoded password in `REDIS_URL` |
 | `DATABASE_URL` | **Yes** | `postgresql+psycopg://copilot:CHANGE_ME_DB_PASSWORD@postgres:5432/copilot_db` | Backend / Alembic | PostgreSQL connection URI using `psycopg` v3 |
 | `CHECKPOINT_POOL_MIN_SIZE` | No | `1` | Backend | Minimum `AsyncConnectionPool` connections for `AsyncPostgresSaver` (Phase 6 Active) |
 | `CHECKPOINT_POOL_MAX_SIZE` | No | `4` | Backend | Maximum `AsyncConnectionPool` connections for `AsyncPostgresSaver` (Phase 6 Active) |

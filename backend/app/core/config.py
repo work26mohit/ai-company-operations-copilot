@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     refresh_cookie_name: str = "copilot_refresh_token"
     csrf_cookie_name: str = "copilot_csrf_token"
+    allow_public_registration: bool | None = None
 
     backend_cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
 
@@ -253,13 +254,67 @@ class Settings(BaseSettings):
             raise ValueError("CHUNK_OVERLAP_CHARS must be strictly less than CHUNK_SIZE_CHARS")
 
         if self.app_env == "production":
+            import ipaddress
+            from urllib.parse import urlparse
+
             if self.debug:
                 raise ValueError("DEBUG must be false in production")
+            if self.cookie_secure is False:
+                raise ValueError("COOKIE_SECURE cannot be false in production")
             if "CHANGE_ME" in secret or secret.startswith("YOUR_"):
                 raise ValueError("JWT_SECRET_KEY cannot use placeholder text in production")
             if not self.backend_cors_origins or "*" in self.backend_cors_origins:
                 raise ValueError("Wildcard or empty CORS origins are forbidden in production")
+
+            db_parsed = urlparse(self.database_url)
+            db_pass = db_parsed.password or ""
+            if not db_pass or "CHANGE_ME" in db_pass or db_pass.startswith("YOUR_"):
+                raise ValueError(
+                    "DATABASE_URL must use a strong non-placeholder password in production"
+                )
+
+            for label, raw_redis in (
+                ("REDIS_URL", self.redis_url),
+                ("CELERY_BROKER_URL", self.celery_broker_url),
+                ("CELERY_RESULT_BACKEND", self.celery_result_backend),
+            ):
+                if raw_redis is None:
+                    continue
+                r_parsed = urlparse(raw_redis)
+                r_pass = r_parsed.password or ""
+                if (
+                    r_parsed.scheme not in {"redis", "rediss"}
+                    or not r_parsed.hostname
+                    or not r_pass
+                    or "CHANGE_ME" in r_pass
+                    or r_pass.startswith("YOUR_")
+                ):
+                    raise ValueError(
+                        f"{label} must specify authenticated Redis credentials in production"
+                    )
+
+            if self.trust_proxy_headers:
+                if not self.trusted_proxy_ips:
+                    raise ValueError(
+                        "TRUSTED_PROXY_IPS cannot be empty when TRUST_PROXY_HEADERS is enabled"
+                    )
+                for entry in self.trusted_proxy_ips:
+                    if entry in {"*", "0.0.0.0/0", "::/0"}:
+                        raise ValueError("Overly broad TRUSTED_PROXY_IPS wildcard is forbidden")
+                    try:
+                        net = ipaddress.ip_network(entry, strict=False)
+                        if net.prefixlen == 0:
+                            raise ValueError("Overly broad TRUSTED_PROXY_IPS CIDR is forbidden")
+                    except ValueError as exc:
+                        raise ValueError(f"Invalid TRUSTED_PROXY_IPS entry: {entry}") from exc
         return self
+
+    @property
+    def is_public_registration_allowed(self) -> bool:
+        """Return whether open employee self-registration is enabled."""
+        if self.allow_public_registration is not None:
+            return self.allow_public_registration
+        return self.app_env != "production"
 
     @property
     def is_cookie_secure(self) -> bool:

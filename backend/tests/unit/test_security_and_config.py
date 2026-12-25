@@ -3,6 +3,7 @@
 import json
 import logging
 import uuid
+from typing import Any
 
 import pytest
 from app.core.config import Settings
@@ -19,7 +20,9 @@ from app.core.security import (
     verify_password,
     verify_password_and_update,
 )
+from app.security.rate_limiter import resolve_client_ip
 from pydantic import ValidationError
+from starlette.requests import Request
 
 
 def test_password_hashing_and_verification() -> None:
@@ -147,6 +150,121 @@ def test_argon2_upgrade_from_legacy_64mib_parameters_and_lazy_dummy_verify() -> 
     ok_again, new_again = verify_password_and_update("LegacyPass123!", new_good)
     assert ok_again is True
     assert new_again is None
+
+
+def test_production_config_rejects_missing_redis_auth_insecure_cookie_and_broad_proxies() -> None:
+    base: dict[str, Any] = {
+        "app_env": "production",
+        "debug": False,
+        "database_url": (
+            "postgresql+psycopg://copilot_app:StrongProdPass123@postgres:5432/copilot_db_prod"
+        ),
+        "redis_url": "redis://:StrongRedisPass123@redis:6379/0",
+        "jwt_secret_key": "x" * 48,
+        "backend_cors_origins": ["https://smartcopilot-ai.duckdns.org"],
+        "cookie_secure": True,
+        "trust_proxy_headers": True,
+        "trusted_proxy_ips": ["172.28.0.10"],
+    }
+
+    valid = Settings.model_validate(base)
+    assert valid.is_cookie_secure is True
+    assert valid.is_public_registration_allowed is False
+
+    # Missing Redis password rejected
+    with pytest.raises(ValidationError):
+        Settings.model_validate({**base, "redis_url": "redis://redis:6379/0"})
+
+    # Placeholder Redis password rejected
+    with pytest.raises(ValidationError):
+        Settings.model_validate({**base, "redis_url": "redis://:CHANGE_ME_REDIS@redis:6379/0"})
+
+    # Unauthenticated Celery override rejected
+    with pytest.raises(ValidationError):
+        Settings.model_validate({**base, "celery_broker_url": "redis://redis:6379/0"})
+
+    # Insecure cookie in production rejected
+    with pytest.raises(ValidationError):
+        Settings.model_validate({**base, "cookie_secure": False})
+
+    # Placeholder DB password rejected
+    with pytest.raises(ValidationError):
+        Settings.model_validate(
+            {
+                **base,
+                "database_url": (
+                    "postgresql+psycopg://copilot_app:CHANGE_ME_DB@postgres:5432/copilot_db_prod"
+                ),
+            }
+        )
+
+    # Empty or wildcard trusted proxies rejected when TRUST_PROXY_HEADERS=true
+    with pytest.raises(ValidationError):
+        Settings.model_validate({**base, "trusted_proxy_ips": []})
+    with pytest.raises(ValidationError):
+        Settings.model_validate({**base, "trusted_proxy_ips": ["0.0.0.0/0"]})
+    with pytest.raises(ValidationError):
+        Settings.model_validate({**base, "trusted_proxy_ips": ["::/0"]})
+
+
+def test_json_log_formatter_redacts_url_credentials() -> None:
+    formatter = JsonLogFormatter()
+    record = logging.LogRecord(
+        name="app.test",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg=(
+            "Failed connecting redis://:S3cret%40Redis@redis:6379/0 and "
+            "postgresql+psycopg://copilot_app:DbSecret99@postgres:5432/copilot_db_prod"
+        ),
+        args=(),
+        exc_info=None,
+    )
+    formatted = json.loads(formatter.format(record))
+    assert "S3cret" not in formatted["message"]
+    assert "DbSecret99" not in formatted["message"]
+    assert "redis://:[REDACTED]@redis:6379/0" in formatted["message"]
+    assert (
+        "postgresql+psycopg://copilot_app:[REDACTED]@postgres:5432/copilot_db_prod"
+        in formatted["message"]
+    )
+
+
+def test_resolve_client_ip_trusted_proxy_and_spoofing_protection() -> None:
+    def _req(peer: str, xff: str | None = None) -> Request:
+        headers = [(b"x-forwarded-for", xff.encode("latin-1"))] if xff is not None else []
+        return Request({"type": "http", "client": (peer, 12345), "headers": headers})
+
+    settings = Settings(
+        app_env="test",
+        database_url="postgresql+psycopg://u:p@localhost:5432/db",
+        redis_url="redis://:p@localhost:6379/1",
+        jwt_secret_key="unit-test-secret-key-with-more-than-32-characters",
+        trust_proxy_headers=True,
+        trusted_proxy_ips=["172.28.0.10", "fd00:10::/64"],
+    )
+
+    # Direct trusted IPv4 proxy forwards real IPv4 client
+    assert resolve_client_ip(_req("172.28.0.10", "203.0.113.5"), settings) == "203.0.113.5"
+
+    # Spoofed leftmost X-Forwarded-For is ignored in favor of rightmost non-proxy hop
+    assert (
+        resolve_client_ip(_req("172.28.0.10", "1.2.3.4, 198.51.100.7, 172.28.0.10"), settings)
+        == "198.51.100.7"
+    )
+
+    # Untrusted peer (even inside same bridge subnet) cannot spoof X-Forwarded-For
+    assert resolve_client_ip(_req("172.28.0.99", "8.8.8.8"), settings) == "172.28.0.99"
+
+    # IPv6 client behind trusted IPv4 proxy, and IPv4 client behind trusted IPv6 CIDR proxy
+    assert resolve_client_ip(_req("172.28.0.10", "2001:0db8::0001"), settings) == "2001:db8::1"
+    assert resolve_client_ip(_req("fd00:10::5", "198.51.100.42"), settings) == "198.51.100.42"
+
+    # Malformed rightmost forwarded header falls back safely to peer IP
+    assert resolve_client_ip(_req("172.28.0.10", "not-an-ip"), settings) == "172.28.0.10"
+    assert resolve_client_ip(_req("172.28.0.10", "203.0.113.5, garbage"), settings) == "172.28.0.10"
+
 
     # Lazy dummy hash equalization executes without error
     verify_dummy_password("AnyPassword123!")

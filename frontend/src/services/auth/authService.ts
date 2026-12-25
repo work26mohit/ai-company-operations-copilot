@@ -1,4 +1,5 @@
 import type {
+  AuthConfigResponse,
   AuthResponse,
   HealthResponse,
   LoginPayload,
@@ -10,6 +11,11 @@ import { apiClient, performSingleFlightRefresh } from '../api/apiClient'
 import { clearAccessToken, setAccessToken } from './tokenStore'
 
 export const authService = {
+  async getAuthConfig(): Promise<AuthConfigResponse> {
+    const response = await apiClient.get<AuthConfigResponse>('/auth/config')
+    return response.data
+  },
+
   async register(payload: RegisterPayload): Promise<User> {
     const response = await apiClient.post<User>('/auth/register', payload)
     return response.data

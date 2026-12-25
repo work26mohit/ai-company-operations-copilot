@@ -1,10 +1,11 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { UserPlus } from 'lucide-react'
+import { Lock, UserPlus } from 'lucide-react'
 import { Button } from '../../components/ui/Button'
 import { Input } from '../../components/ui/Input'
 import { useToast } from '../../context/ToastContext'
 import { useAuth } from '../../hooks/useAuth'
+import { authService } from '../../services/auth/authService'
 import { extractApiErrorMessage } from '../../utils/errors'
 
 interface RegisterErrors {
@@ -22,10 +23,31 @@ export function RegisterPage() {
   const [confirmPassword, setConfirmPassword] = useState('')
   const [errors, setErrors] = useState<RegisterErrors>({})
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const [publicRegistrationEnabled, setPublicRegistrationEnabled] = useState<boolean | null>(null)
 
   const { register } = useAuth()
   const { showToast } = useToast()
   const navigate = useNavigate()
+
+  useEffect(() => {
+    let active = true
+    const loadConfig = async () => {
+      try {
+        if (typeof authService.getAuthConfig !== 'function') {
+          if (active) setPublicRegistrationEnabled(true)
+          return
+        }
+        const cfg = await authService.getAuthConfig()
+        if (active) setPublicRegistrationEnabled(Boolean(cfg.public_registration_enabled))
+      } catch {
+        if (active) setPublicRegistrationEnabled(false)
+      }
+    }
+    void loadConfig()
+    return () => {
+      active = false
+    }
+  }, [])
 
   const validate = (): RegisterErrors => {
     const next: RegisterErrors = {}
@@ -76,6 +98,46 @@ export function RegisterPage() {
     } finally {
       setIsSubmitting(false)
     }
+  }
+
+  if (publicRegistrationEnabled === null) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-12">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500 shadow-sm">
+          Checking registration policy...
+        </div>
+      </div>
+    )
+  }
+
+  if (publicRegistrationEnabled === false) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-12">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
+          <div className="mb-4 flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-700 text-white">
+              <Lock className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-xl font-bold text-slate-900">Public Registration Disabled</h1>
+              <p className="text-sm text-slate-500">AI Company Operations Platform</p>
+            </div>
+          </div>
+          <p className="text-sm text-slate-600">
+            Self-service registration is disabled in this environment. Please sign in with an
+            administrator-issued demonstration or employee account.
+          </p>
+          <div className="mt-6">
+            <Link
+              to="/login"
+              className="inline-flex w-full items-center justify-center rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
+            >
+              Back to Sign In
+            </Link>
+          </div>
+        </div>
+      </div>
+    )
   }
 
   return (

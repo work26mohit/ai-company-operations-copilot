@@ -9,6 +9,7 @@ import type { User } from '../types/auth'
 
 vi.mock('../services/auth/authService', () => ({
   authService: {
+    getAuthConfig: vi.fn(),
     register: vi.fn(),
     login: vi.fn(),
     restoreSession: vi.fn(),
@@ -43,6 +44,7 @@ describe('Frontend Authentication & Protected Routes', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     clearAccessToken()
+    mockedAuth.getAuthConfig.mockResolvedValue({ public_registration_enabled: true })
     mockedAuth.restoreSession.mockResolvedValue(null)
     mockedAuth.getHealth.mockResolvedValue({
       status: 'healthy',
@@ -207,5 +209,22 @@ describe('Frontend Authentication & Protected Routes', () => {
 
     expect(await screen.findByText(/workspace directory \(admin only\)/i)).toBeInTheDocument()
     expect((await screen.findAllByText('admin@company.com')).length).toBeGreaterThan(0)
+  })
+
+  it('hides self-registration links and disables /register when public registration is disabled', async () => {
+    mockedAuth.getAuthConfig.mockResolvedValue({ public_registration_enabled: false })
+
+    renderAt('/login')
+    await screen.findByRole('heading', { name: /sign in to ops copilot/i })
+    expect(
+      await screen.findByText(/self-service registration is disabled/i),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /create an account/i })).not.toBeInTheDocument()
+
+    renderAt('/register')
+    expect(
+      await screen.findByRole('heading', { name: /public registration disabled/i }),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /create account/i })).not.toBeInTheDocument()
   })
 })
