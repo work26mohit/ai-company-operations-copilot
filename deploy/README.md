@@ -8,6 +8,7 @@ This directory contains production reverse-proxy and database/Redis initializati
 - `Caddyfile.smoke`: Isolated local HTTP-only smoke-test configuration (`:80`, no TLS issuance, no HSTS).
 - `redis/entrypoint.sh`: Writes an authenticated `redis-prod.conf` (`chmod 600`) from `REDIS_PASSWORD` without exposing credentials in `ps` / command-line arguments (`appendonly yes`, `appendfsync everysec`, `maxmemory-policy noeviction`).
 - `postgres/init-roles.sh`: Initializes a dedicated non-superuser runtime database role (`POSTGRES_APP_USER`) separated from the owner/migration role (`POSTGRES_USER`).
+- `systemd/smartcopilot-backup.{service,timer}`: Daily `02:00 UTC` backup unit templates invoking `scripts/backup-production.sh` (see [phase10-backup-and-restore.md](../docs/phase10-backup-and-restore.md); **not enabled** until post-deployment verification).
 
 ---
 

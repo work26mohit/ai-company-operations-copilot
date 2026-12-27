@@ -1,0 +1,11 @@
+[Unit]
+Description=Run AI Company Operations Copilot backup once daily at 02:00 UTC
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit=smartcopilot-backup.service
+
+[Install]
+WantedBy=timers.target
