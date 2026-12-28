@@ -1,8 +1,10 @@
 import type {
   AuthConfigResponse,
   AuthResponse,
+  ChangePasswordPayload,
   HealthResponse,
   LoginPayload,
+  MessageResponse,
   RegisterPayload,
   User,
   UserListResponse,
@@ -51,6 +53,11 @@ export const authService = {
 
   async getHealth(): Promise<HealthResponse> {
     const response = await apiClient.get<HealthResponse>('/health')
+    return response.data
+  },
+
+  async changePassword(payload: ChangePasswordPayload): Promise<MessageResponse> {
+    const response = await apiClient.post<MessageResponse>('/auth/change-password', payload)
     return response.data
   },
 }

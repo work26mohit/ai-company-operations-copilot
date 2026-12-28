@@ -1,3 +1,4 @@
+import { ChangePasswordForm } from '../../components/security/ChangePasswordForm'
 import { Badge } from '../../components/ui/Badge'
 import { Button } from '../../components/ui/Button'
 import { Card } from '../../components/ui/Card'
@@ -76,6 +77,13 @@ export function ProfilePage() {
             </dd>
           </div>
         </dl>
+      </Card>
+
+      <Card
+        title="Account Security"
+        description="Update your password regularly. All existing sessions are revoked immediately on change."
+      >
+        <ChangePasswordForm />
       </Card>
     </div>
   )

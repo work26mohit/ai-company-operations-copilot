@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.dependencies.auth import require_admin, require_employee_or_admin
+from app.dependencies.auth import get_current_user_allow_password_change, require_admin
 from app.models.user import User
 from app.schemas.user import UserListResponse, UserRead
 from app.services.user_service import UserService
@@ -18,9 +18,9 @@ router = APIRouter(prefix="/users", tags=["users"])
     summary="Get authenticated user profile",
 )
 async def get_me(
-    current_user: User = Depends(require_employee_or_admin),
+    current_user: User = Depends(get_current_user_allow_password_change),
 ) -> UserRead:
-    """Return the authenticated employee or admin profile."""
+    """Return the authenticated user profile (allowed when password change is required)."""
     return UserRead.model_validate(current_user)
 
 

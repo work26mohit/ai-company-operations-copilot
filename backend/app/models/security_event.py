@@ -37,6 +37,12 @@ class SecurityEvent(Base):
         nullable=True,
         index=True,
     )
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     event_category: Mapped[str] = mapped_column(String(64), nullable=False)
     severity: Mapped[str] = mapped_column(String(16), nullable=False)
     policy_id: Mapped[str] = mapped_column(String(64), nullable=False)

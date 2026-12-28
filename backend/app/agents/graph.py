@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -275,6 +276,7 @@ def build_copilot_graph(
     settings: Settings | None = None,
     redis_manager: RedisManager | None = None,
     on_research_routed: Callable[[float], Awaitable[None]] | None = None,
+    authorize_user_fn: Callable[[uuid.UUID], Awaitable[None]] | None = None,
     tracer: ObservabilityTracer | None = None,
 ) -> Any:
     """Compile the Phase 8 LangGraph StateGraph with optional durable PostgreSQL checkpointer."""
@@ -289,6 +291,7 @@ def build_copilot_graph(
         settings=settings,
         redis_manager=redis_manager,
         on_research_routed=on_research_routed,
+        authorize_user_fn=authorize_user_fn,
     )
     workflow = StateGraph(AgentState)
 

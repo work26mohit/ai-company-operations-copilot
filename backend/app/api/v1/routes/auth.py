@@ -7,9 +7,16 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import AuthorizationError
 from app.core.security import generate_csrf_token
 from app.db.session import get_db
-from app.dependencies.auth import verify_csrf_for_cookie_auth
-from app.dependencies.security import enforce_public_rate_limit
-from app.schemas.auth import AuthConfigResponse, AuthResponse, LoginRequest, RegisterRequest
+from app.dependencies.auth import verify_csrf_for_cookie_auth, verify_csrf_if_cookie_present
+from app.dependencies.security import enforce_public_rate_limit, enforce_user_rate_limit
+from app.models.user import User
+from app.schemas.auth import (
+    AuthConfigResponse,
+    AuthResponse,
+    ChangePasswordRequest,
+    LoginRequest,
+    RegisterRequest,
+)
 from app.schemas.common import MessageResponse
 from app.schemas.user import UserRead
 from app.services.auth_service import AuthService
@@ -167,3 +174,29 @@ async def logout(
     await service.logout(raw_refresh)
     _clear_auth_cookies(response=response, settings=settings)
     return MessageResponse(message="Logged out successfully")
+
+
+@router.post(
+    "/change-password",
+    response_model=MessageResponse,
+    dependencies=[Depends(verify_csrf_if_cookie_present)],
+    summary="Change authenticated user's password and revoke all existing sessions",
+)
+async def change_password(
+    payload: ChangePasswordRequest,
+    response: Response,
+    current_user: User = Depends(
+        enforce_user_rate_limit(
+            "change_password",
+            lambda s: s.rate_limit_change_password_per_window,
+            allow_must_change_password=True,
+        )
+    ),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> MessageResponse:
+    """Update authenticated user's password atomically, invalidate tokens, and clear cookies."""
+    service = AuthService(db, settings)
+    await service.change_password(user_id=current_user.id, payload=payload)
+    _clear_auth_cookies(response=response, settings=settings)
+    return MessageResponse(message="Password changed successfully. Please sign in again.")

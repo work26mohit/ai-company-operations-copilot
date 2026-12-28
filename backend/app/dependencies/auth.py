@@ -17,12 +17,14 @@ from app.repositories.user_repository import UserRepository
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
-async def get_current_user(
-    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
-    db: AsyncSession = Depends(get_db),
-    settings: Settings = Depends(get_settings),
+async def _authenticate_user_token(
+    *,
+    credentials: HTTPAuthorizationCredentials | None,
+    db: AsyncSession,
+    settings: Settings,
+    allow_password_change_required: bool,
 ) -> User:
-    """Authenticate Bearer JWT and load active user from PostgreSQL."""
+    """Validate Bearer JWT, token_version, active status, and forced password policy."""
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise AuthenticationError("Missing bearer authentication token")
 
@@ -32,7 +34,42 @@ async def get_current_user(
         raise AuthenticationError("Authenticated user no longer exists")
     if not user.is_active:
         raise AuthenticationError("User account is inactive")
+    if payload.token_version != user.token_version:
+        raise AuthenticationError("Authentication token has been revoked")
+    if not allow_password_change_required and user.must_change_password:
+        raise AuthorizationError(
+            "Password change required before accessing this resource.",
+            error_code="password_change_required",
+        )
     return user
+
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> User:
+    """Authenticate Bearer JWT and require active user with no pending password reset."""
+    return await _authenticate_user_token(
+        credentials=credentials,
+        db=db,
+        settings=settings,
+        allow_password_change_required=False,
+    )
+
+
+async def get_current_user_allow_password_change(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> User:
+    """Authenticate Bearer JWT for /users/me and /auth/change-password even when restricted."""
+    return await _authenticate_user_token(
+        credentials=credentials,
+        db=db,
+        settings=settings,
+        allow_password_change_required=True,
+    )
 
 
 def require_roles(

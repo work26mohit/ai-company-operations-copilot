@@ -6,6 +6,7 @@ export interface User {
   full_name: string
   role: UserRole
   is_active: boolean
+  must_change_password?: boolean
   created_at: string
   updated_at: string
 }
@@ -35,6 +36,46 @@ export interface AuthConfigResponse {
 export interface UserListResponse {
   items: User[]
   total: number
+}
+
+export interface MessageResponse {
+  message: string
+}
+
+export interface ChangePasswordPayload {
+  current_password: string
+  new_password: string
+  confirm_password: string
+}
+
+export interface AdminUserListResponse {
+  items: User[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export interface AdminCreateEmployeePayload {
+  full_name: string
+  email: string
+  temporary_password: string
+  confirm_temporary_password: string
+  must_change_password: boolean
+}
+
+export interface AdminUserStatusUpdatePayload {
+  is_active: boolean
+}
+
+export interface AdminResetPasswordPayload {
+  admin_current_password: string
+  new_temporary_password: string
+  confirm_temporary_password: string
+}
+
+export interface AdminResetPasswordResponse {
+  message: string
+  user: User
 }
 
 export interface HealthResponse {

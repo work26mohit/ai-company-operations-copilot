@@ -32,6 +32,12 @@ class RefreshTokenRepository:
         await self._db.flush()
         return record
 
+    async def get_user_id_by_token_hash(self, token_hash: str) -> uuid.UUID | None:
+        """Lookup the owning user_id for a refresh token hash without caching the ORM row."""
+        stmt = select(RefreshToken.user_id).where(RefreshToken.token_hash == token_hash)
+        result = await self._db.execute(stmt)
+        return result.scalar_one_or_none()
+
     async def get_by_token_hash(
         self,
         token_hash: str,
@@ -41,7 +47,7 @@ class RefreshTokenRepository:
         """Lookup a refresh token record by its SHA-256 hash."""
         stmt = select(RefreshToken).where(RefreshToken.token_hash == token_hash)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         result = await self._db.execute(stmt)
         return result.scalar_one_or_none()
 

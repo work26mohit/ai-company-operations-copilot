@@ -11,7 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.db.redis import RedisManager, get_redis_manager
 from app.db.session import get_db
-from app.dependencies.auth import require_admin, require_employee_or_admin
+from app.dependencies.auth import (
+    get_current_user_allow_password_change,
+    require_admin,
+    require_employee_or_admin,
+)
 from app.models.user import User
 from app.security.audit import SecurityAuditService
 from app.security.exceptions import RateLimiterUnavailableError, RateLimitExceededError
@@ -64,9 +68,16 @@ def enforce_user_rate_limit(
     limit_selector: Callable[[Settings], int],
     *,
     require_admin_user: bool = False,
+    allow_must_change_password: bool = False,
 ) -> Callable[..., Coroutine[Any, Any, User]]:
     """Authenticate user AND enforce atomic per-user Redis rate limit."""
-    user_dep = require_admin if require_admin_user else require_employee_or_admin
+    if require_admin_user and allow_must_change_password:
+        raise ValueError("Admin endpoints cannot bypass forced password change enforcement.")
+    user_dep = (
+        get_current_user_allow_password_change
+        if allow_must_change_password
+        else (require_admin if require_admin_user else require_employee_or_admin)
+    )
 
     async def _dependency(
         request: Request,

@@ -69,6 +69,7 @@ class ApprovalRepository:
                 selectinload(ApprovalRequest.owner),
                 selectinload(ApprovalRequest.decided_by),
             )
+            .execution_options(populate_existing=True)
             .where(ApprovalRequest.id == approval_id)
         )
         if with_audit_logs:

@@ -73,6 +73,7 @@ class SecurityEventCreate(BaseModel):
     request_id: str | None = None
     agent_run_id: uuid.UUID | None = None
     user_id: uuid.UUID | None = None
+    actor_user_id: uuid.UUID | None = None
     route_path: str | None = None
     duration_ms: int = 0
 
@@ -87,6 +88,7 @@ class SecurityEventRead(BaseModel):
     request_id: str | None = None
     agent_run_id: uuid.UUID | None = None
     user_id: uuid.UUID | None = None
+    actor_user_id: uuid.UUID | None = None
     event_category: str
     severity: str
     policy_id: str

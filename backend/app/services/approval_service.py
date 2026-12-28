@@ -33,6 +33,7 @@ from app.repositories.agent_run_repository import AgentRunRepository
 from app.repositories.approval_repository import ApprovalRepository
 from app.repositories.business_repository import BusinessAccessScope, BusinessRepository
 from app.repositories.conversation_repository import ConversationRepository
+from app.repositories.user_repository import UserRepository
 from app.schemas.approval import (
     ApprovalAuditLogRead,
     ApprovalDecisionResponse,
@@ -56,7 +57,37 @@ class ApprovalService:
         self._business_repo = BusinessRepository(db)
         self._conv_repo = ConversationRepository(db)
         self._run_repo = AgentRunRepository(db)
+        self._user_repo = UserRepository(db)
         self._eligibility = RefundEligibilityService()
+
+    async def _require_active_user(
+        self,
+        user_id: uuid.UUID,
+        *,
+        expected_role: UserRole | None = None,
+        label: str = "User",
+        allow_must_change_password: bool = True,
+    ) -> User | None:
+        """Reload authoritative user state from DB when running against an AsyncSession."""
+        if not isinstance(self._db, AsyncSession):
+            return None
+        user = await self._user_repo.get_by_id(user_id, populate_existing=True)
+        if user is None or not user.is_active:
+            raise AuthorizationError(
+                f"{label} account is inactive or no longer authorized.",
+                error_code="user_account_inactive",
+            )
+        if expected_role is not None and user.role != expected_role:
+            raise AuthorizationError(
+                f"{label} account no longer holds required authorization.",
+                error_code="role_authorization_changed",
+            )
+        if not allow_must_change_password and user.must_change_password:
+            raise AuthorizationError(
+                f"{label} must change their password before continuing.",
+                error_code="password_change_required",
+            )
+        return user
 
     @staticmethod
     def to_read(req: ApprovalRequest) -> ApprovalRequestRead:
@@ -100,6 +131,16 @@ class ApprovalService:
         thread_id: str | None = None,
     ) -> tuple[bool, dict[str, Any] | None, str | None]:
         """Validate schema, ownership scope, and business preconditions before queueing."""
+        try:
+            await self._require_active_user(
+                owner_user_id,
+                expected_role=owner_role,
+                label="Requesting user",
+                allow_must_change_password=False,
+            )
+        except AuthorizationError as exc:
+            return False, None, exc.message
+
         if thread_id:
             existing_active = await self._repo.get_active_by_thread_id(thread_id=thread_id)
             if existing_active is not None:
@@ -231,6 +272,11 @@ class ApprovalService:
         proposed_action: dict[str, Any],
     ) -> ApprovalRequest:
         """Persist and commit a pending ApprovalRequest strictly before LangGraph interrupt()."""
+        await self._require_active_user(
+            owner_user_id,
+            label="Requesting user",
+            allow_must_change_password=False,
+        )
         if agent_run_id is not None:
             existing_run_req = await self._repo.get_by_agent_run_id(agent_run_id=agent_run_id)
             if existing_run_req is not None:
@@ -730,6 +776,12 @@ class ApprovalService:
         reason: str | None = None,
     ) -> ApprovalRequest:
         """Enforce Admin RBAC, separation of duties, expiration, and atomic decision commit."""
+        await self._require_active_user(
+            actor.id,
+            expected_role=UserRole.ADMIN,
+            label="Administrator",
+            allow_must_change_password=False,
+        )
         if not actor.is_active or actor.role != UserRole.ADMIN:
             raise AuthorizationError("Only active administrators may approve or reject requests.")
 
@@ -791,6 +843,11 @@ class ApprovalService:
         reason: str | None = None,
     ) -> ApprovalRequest:
         """Allow the requesting user (only) to cancel their own pending approval."""
+        await self._require_active_user(
+            actor.id,
+            label="Requesting user",
+            allow_must_change_password=False,
+        )
         await self.expire_overdue_requests(owner_user_id=actor.id)
         req = await self._repo.get_by_id(approval_id=approval_id, for_update=True)
         if req is None:

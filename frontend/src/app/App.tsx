@@ -6,6 +6,7 @@ import { AuthProvider } from '../context/AuthContext'
 import { ToastProvider } from '../context/ToastContext'
 import { DashboardLayout } from '../layouts/DashboardLayout'
 import { LoginPage } from '../pages/auth/LoginPage'
+import { ForceChangePasswordPage } from '../pages/auth/ForceChangePasswordPage'
 import { RegisterPage } from '../pages/auth/RegisterPage'
 import { AssistantPage } from '../pages/assistant/AssistantPage'
 import { ApprovalsPage } from '../pages/approvals/ApprovalsPage'
@@ -20,6 +21,7 @@ import { ProtectedRoute } from '../routes/ProtectedRoute'
 import { PublicOnlyRoute } from '../routes/PublicOnlyRoute'
 
 const EvaluationsPage = lazy(() => import('../pages/evaluations/EvaluationsPage'))
+const UsersPage = lazy(() => import('../pages/users/UsersPage'))
 
 export function AppRoutes() {
   return (
@@ -32,6 +34,7 @@ export function AppRoutes() {
       </Route>
 
       <Route element={<ProtectedRoute />}>
+        <Route path="/change-password" element={<ForceChangePasswordPage />} />
         <Route element={<DashboardLayout />}>
           <Route path="/dashboard" element={<DashboardPage />} />
           <Route path="/assistant" element={<AssistantPage />} />
@@ -46,6 +49,14 @@ export function AppRoutes() {
               element={
                 <Suspense fallback={<LoadingScreen message="Loading evaluation dashboard..." />}>
                   <EvaluationsPage />
+                </Suspense>
+              }
+            />
+            <Route
+              path="/users"
+              element={
+                <Suspense fallback={<LoadingScreen message="Loading user management..." />}>
+                  <UsersPage />
                 </Suspense>
               }
             />

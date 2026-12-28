@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
@@ -9,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.exceptions import AuthenticationError, ConflictError
+from app.core.exceptions import AuthenticationError, ConflictError, ValidationAppError
 from app.core.security import (
     create_access_token,
     generate_refresh_token,
@@ -21,8 +22,10 @@ from app.core.security import (
 from app.models.user import User, UserRole
 from app.repositories.refresh_token_repository import RefreshTokenRepository
 from app.repositories.user_repository import UserRepository
-from app.schemas.auth import AuthResponse, LoginRequest, RegisterRequest
+from app.schemas.auth import AuthResponse, ChangePasswordRequest, LoginRequest, RegisterRequest
 from app.schemas.user import UserRead
+from app.security.audit import SecurityAuditService
+from app.security.schemas import SecuritySeverity
 
 logger = logging.getLogger(__name__)
 
@@ -94,14 +97,20 @@ class AuthService:
         *,
         is_disconnected: Callable[[], Awaitable[bool]] | None = None,
     ) -> tuple[AuthResponse, str]:
-        """Validate and rotate a refresh token with reuse detection."""
+        """Validate and rotate a refresh token with reuse detection and lock ordering."""
         if not raw_refresh_token:
             raise AuthenticationError("Missing refresh token")
 
         now = datetime.now(UTC)
         token_hash = hash_refresh_token(raw_refresh_token)
-        record = await self._refresh_repo.get_by_token_hash(token_hash, for_update=True)
+        # Lock User first, then RefreshToken, matching change_password/reset/deactivation
+        # to eliminate lock-order deadlocks and concurrent revocation races.
+        owner_user_id = await self._refresh_repo.get_user_id_by_token_hash(token_hash)
+        if owner_user_id is None:
+            raise AuthenticationError("Invalid refresh token")
 
+        user = await self._user_repo.get_by_id(owner_user_id, for_update=True)
+        record = await self._refresh_repo.get_by_token_hash(token_hash, for_update=True)
         if record is None:
             raise AuthenticationError("Invalid refresh token")
 
@@ -125,7 +134,6 @@ class AuthService:
             await self._db.commit()
             raise AuthenticationError("Refresh token has expired")
 
-        user = await self._user_repo.get_by_id(record.user_id)
         if user is None or not user.is_active:
             await self._abort_if_disconnected(is_disconnected)
             await self._refresh_repo.revoke(record, revoked_at=now)
@@ -148,6 +156,68 @@ class AuthService:
             await self._db.rollback()
             raise AuthenticationError("Client disconnected before session rotation")
 
+    async def change_password(
+        self,
+        *,
+        user_id: uuid.UUID,
+        payload: ChangePasswordRequest,
+    ) -> None:
+        """Atomically verify current password, rotate hash, bump token_version, and revoke."""
+        audit = SecurityAuditService(self._db)
+        user = await self._user_repo.get_by_id(user_id, for_update=True)
+        if user is None or not user.is_active:
+            raise AuthenticationError("User account is inactive")
+
+        verified, _ = await asyncio.to_thread(
+            verify_password_and_update,
+            payload.current_password,
+            user.hashed_password,
+        )
+        if not verified:
+            await audit.record_event(
+                event_category="account_security",
+                severity=SecuritySeverity.MEDIUM,
+                policy_id="sec.auth.change_password",
+                reason_code="invalid_current_password",
+                action_outcome="blocked",
+                user_id=user.id,
+                actor_user_id=user.id,
+                route_path="/api/v1/auth/change-password",
+                commit=True,
+            )
+            raise AuthenticationError(
+                "Current password is incorrect",
+                error_code="invalid_current_password",
+            )
+
+        if payload.new_password == payload.current_password:
+            raise ValidationAppError(
+                "New password must differ from current password",
+                error_code="password_reuse",
+            )
+
+        now = datetime.now(UTC)
+        new_hash = await asyncio.to_thread(hash_password, payload.new_password)
+        user.hashed_password = new_hash
+        user.must_change_password = False
+        user.token_version = int(user.token_version) + 1
+        await self._refresh_repo.revoke_all_for_user(user.id, revoked_at=now)
+        await audit.record_event(
+            event_category="account_security",
+            severity=SecuritySeverity.MEDIUM,
+            policy_id="sec.auth.change_password",
+            reason_code="password_changed",
+            action_outcome="allowed",
+            user_id=user.id,
+            actor_user_id=user.id,
+            route_path="/api/v1/auth/change-password",
+        )
+        await self._db.commit()
+        logger.info(
+            "User password changed; all sessions invalidated",
+            extra={"user_id": str(user.id)},
+        )
+
     async def logout(self, raw_refresh_token: str | None) -> None:
         """Revoke the active refresh token on logout."""
         if not raw_refresh_token:
@@ -165,6 +235,7 @@ class AuthService:
             user_id=user.id,
             role=user.role.value,
             settings=self._settings,
+            token_version=int(user.token_version),
         )
         raw_refresh = generate_refresh_token()
         refresh_expires_at = datetime.now(UTC) + timedelta(

@@ -18,6 +18,7 @@ export interface AuthContextValue {
   login: (payload: LoginPayload) => Promise<User>
   register: (payload: RegisterPayload) => Promise<User>
   logout: () => Promise<void>
+  clearSession: () => void
   refreshUser: () => Promise<User>
 }
 
@@ -72,6 +73,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  const clearSession = useCallback((): void => {
+    clearAccessToken()
+    setUser(null)
+  }, [])
+
   const refreshUser = useCallback(async (): Promise<User> => {
     const profile = await authService.getMe()
     setUser(profile)
@@ -86,9 +92,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       login,
       register,
       logout,
+      clearSession,
       refreshUser,
     }),
-    [user, isInitializing, login, register, logout, refreshUser],
+    [user, isInitializing, login, register, logout, clearSession, refreshUser],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

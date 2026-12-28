@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import re
 import secrets
 import threading
 import uuid
@@ -44,7 +45,17 @@ class TokenPayload:
     user_id: uuid.UUID
     role: str
     jti: str
+    token_version: int
     expires_at: datetime
+
+
+def validate_password_policy(password: str) -> str:
+    """Enforce consistent platform password strength requirements."""
+    if len(password) < 8 or len(password) > 128:
+        raise ValueError("Password must be between 8 and 128 characters")
+    if not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
+        raise ValueError("Password must include at least one letter and one number")
+    return password
 
 
 def hash_password(plain_password: str) -> str:
@@ -75,6 +86,7 @@ def create_access_token(
     user_id: uuid.UUID,
     role: str,
     settings: Settings,
+    token_version: int = 1,
 ) -> tuple[str, int]:
     """Create a short-lived signed JWT access token and return (token, expires_in_seconds)."""
     now = datetime.now(UTC)
@@ -85,6 +97,7 @@ def create_access_token(
         "role": role,
         "type": "access",
         "jti": str(uuid.uuid4()),
+        "tv": int(token_version),
         "iat": int(now.timestamp()),
         "exp": int(expires_at.timestamp()),
     }
@@ -103,7 +116,7 @@ def decode_access_token(token: str, settings: Settings) -> TokenPayload:
             token,
             settings.jwt_secret_key.get_secret_value(),
             algorithms=[settings.jwt_algorithm],
-            options={"require": ["sub", "role", "type", "exp", "iat", "jti"]},
+            options={"require": ["sub", "role", "type", "exp", "iat", "jti", "tv"]},
         )
     except InvalidTokenError as exc:
         raise AuthenticationError("Invalid or expired access token") from exc
@@ -118,8 +131,17 @@ def decode_access_token(token: str, settings: Settings) -> TokenPayload:
 
     role = str(decoded["role"])
     jti = str(decoded["jti"])
+    raw_tv = decoded["tv"]
+    if isinstance(raw_tv, bool) or not isinstance(raw_tv, int) or raw_tv < 1:
+        raise AuthenticationError("Invalid token version")
     expires_at = datetime.fromtimestamp(int(decoded["exp"]), tz=UTC)
-    return TokenPayload(user_id=user_id, role=role, jti=jti, expires_at=expires_at)
+    return TokenPayload(
+        user_id=user_id,
+        role=role,
+        jti=jti,
+        token_version=raw_tv,
+        expires_at=expires_at,
+    )
 
 
 def generate_refresh_token() -> str:

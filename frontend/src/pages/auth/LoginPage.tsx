@@ -6,6 +6,7 @@ import { Input } from '../../components/ui/Input'
 import { useToast } from '../../context/ToastContext'
 import { useAuth } from '../../hooks/useAuth'
 import { authService } from '../../services/auth/authService'
+import { consumePasswordChangedNotice } from '../../services/auth/tokenStore'
 import { extractApiErrorMessage } from '../../utils/errors'
 
 interface LoginErrors {
@@ -25,7 +26,14 @@ export function LoginPage() {
   const { showToast } = useToast()
   const navigate = useNavigate()
   const location = useLocation()
-  const redirectTarget = (location.state as { from?: string } | null)?.from || '/dashboard'
+  const locationState = location.state as {
+    from?: string
+    passwordChangedMessage?: string
+  } | null
+  const redirectTarget = locationState?.from || '/dashboard'
+  const [passwordChangedMessage] = useState<string | null>(
+    () => locationState?.passwordChangedMessage ?? consumePasswordChangedNotice(),
+  )
 
   useEffect(() => {
     let active = true
@@ -73,8 +81,13 @@ export function LoginPage() {
     setIsSubmitting(true)
     try {
       const user = await login({ email: email.trim(), password })
-      showToast(`Welcome back, ${user.full_name}`, 'success')
-      navigate(redirectTarget, { replace: true })
+      if (user.must_change_password) {
+        showToast('Please set a new personal password to continue.', 'info')
+        navigate('/change-password', { replace: true })
+      } else {
+        showToast(`Welcome back, ${user.full_name}`, 'success')
+        navigate(redirectTarget, { replace: true })
+      }
     } catch (err) {
       const message = extractApiErrorMessage(err, 'Unable to sign in')
       setErrors({ form: message })
@@ -96,6 +109,15 @@ export function LoginPage() {
             <p className="text-sm text-slate-500">AI Company Operations Platform</p>
           </div>
         </div>
+
+        {passwordChangedMessage && (
+          <div
+            role="status"
+            className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800"
+          >
+            {passwordChangedMessage}
+          </div>
+        )}
 
         {errors.form && (
           <div

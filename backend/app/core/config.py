@@ -177,6 +177,8 @@ class Settings(BaseSettings):
     rate_limit_upload_per_window: int = Field(default=20, ge=1, le=200)
     rate_limit_approval_per_window: int = Field(default=30, ge=1, le=200)
     rate_limit_eval_per_window: int = Field(default=30, ge=1, le=200)
+    rate_limit_change_password_per_window: int = Field(default=10, ge=1, le=200)
+    rate_limit_admin_user_per_window: int = Field(default=30, ge=1, le=500)
     trust_proxy_headers: bool = False
     trusted_proxy_ips: list[str] = Field(default_factory=lambda: ["127.0.0.1", "::1"])
     checkpoint_acquire_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)

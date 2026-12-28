@@ -33,9 +33,9 @@ export function AdminRoute() {
               </div>
             </div>
             <p className="text-sm text-slate-600">
-              AI evaluation, organization-wide analytics, and observability trace views are restricted
-              to administrator accounts. Your current workspace role does not have permission to
-              access this route.
+              AI evaluation, user management, organization-wide analytics, and observability trace
+              views are restricted to administrator accounts. Your current workspace role does not
+              have permission to access this route.
             </p>
             <Link
               to="/dashboard"

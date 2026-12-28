@@ -62,7 +62,7 @@ from app.agents.schemas import (
 )
 from app.agents.state import AgentState
 from app.core.config import Settings
-from app.core.exceptions import AppError, ExternalServiceError
+from app.core.exceptions import AppError, AuthorizationError, ExternalServiceError
 from app.integrations.search.base import ExternalSearchProvider
 from app.integrations.search.exceptions import (
     SearchAuthenticationError,
@@ -214,6 +214,7 @@ class CopilotGraphNodes:
         settings: Settings | None = None,
         redis_manager: RedisManager | None = None,
         on_research_routed: Callable[[float], Awaitable[None]] | None = None,
+        authorize_user_fn: Callable[[uuid.UUID], Awaitable[None]] | None = None,
     ) -> None:
         self._gateway = gateway
         self._tool_registry = tool_registry
@@ -225,6 +226,23 @@ class CopilotGraphNodes:
         self._settings = settings
         self._redis_manager = redis_manager
         self._on_research_routed = on_research_routed
+        self._authorize_user_fn = authorize_user_fn
+
+    async def _check_user_authorized(
+        self,
+        user_id_raw: str | None,
+    ) -> tuple[bool, str | None, str | None]:
+        """Revalidate authoritative user authorization state when callback is configured."""
+        if self._authorize_user_fn is None or not user_id_raw:
+            return True, None, None
+        try:
+            uid = uuid.UUID(str(user_id_raw))
+            await self._authorize_user_fn(uid)
+            return True, None, None
+        except AuthorizationError as exc:
+            return False, exc.message, exc.error_code
+        except ValueError:
+            return False, "Invalid user identity in workflow state.", "user_account_inactive"
 
     async def validate_input(self, state: AgentState) -> dict[str, Any]:
         """Validate input bounds, secret leaks, and direct prompt injection before LLM routing."""
@@ -337,6 +355,14 @@ class CopilotGraphNodes:
         """Generate assistant response or request safe registered tool calls."""
         run_id = state["run_id"]
         step_count = state.get("step_count", 0) + 1
+        auth_ok, auth_err, auth_code = await self._check_user_authorized(state.get("user_id"))
+        if not auth_ok:
+            return {
+                "current_step": "generate_response",
+                "step_count": step_count,
+                "error": auth_err,
+                "error_category": auth_code,
+            }
         user_role = UserRole(state["user_role"])
 
         remaining_tools = state.get("max_tool_calls", 4) - state.get("tool_call_count", 0)
@@ -426,6 +452,8 @@ class CopilotGraphNodes:
         new_summaries = list(state.get("tool_summaries", []))
         limit_hit = False
         deadline_hit = False
+        auth_revoked_msg: str | None = None
+        auth_revoked_code: str | None = None
 
         for call in requested:
             call_id = str(call.get("id") or f"call_{used_calls}")
@@ -434,6 +462,29 @@ class CopilotGraphNodes:
             raw_args: dict[str, Any] = (
                 dict(args_candidate) if isinstance(args_candidate, dict) else {}
             )
+
+            auth_ok, auth_err, auth_code = await self._check_user_authorized(
+                state.get("user_id")
+            )
+            if not auth_ok:
+                auth_revoked_msg = auth_err or "User account is inactive or no longer authorized."
+                auth_revoked_code = auth_code or "user_account_inactive"
+                tool_messages.append(
+                    ToolMessage(
+                        content=json.dumps({"error": auth_revoked_msg}),
+                        tool_call_id=call_id,
+                        name=tool_name or "unknown",
+                    )
+                )
+                new_summaries.append(
+                    {
+                        "tool_name": tool_name or "unknown",
+                        "status": "denied",
+                        "duration_ms": 0,
+                        "safe_error_category": auth_revoked_code,
+                    }
+                )
+                break
 
             if deadline is not None and time.monotonic() >= deadline:
                 deadline_hit = True
@@ -520,7 +571,10 @@ class CopilotGraphNodes:
             "tool_results": new_results,
             "tool_summaries": new_summaries,
         }
-        if deadline_hit:
+        if auth_revoked_msg is not None:
+            update_payload["error"] = auth_revoked_msg
+            update_payload["error_category"] = auth_revoked_code
+        elif deadline_hit:
             update_payload["error"] = "Agent workflow execution deadline exceeded"
             update_payload["error_category"] = "execution_timeout"
         elif limit_hit:
@@ -540,6 +594,14 @@ class CopilotGraphNodes:
         """Invoke LLM with Phase 5 read-only business tool schemas."""
         run_id = state["run_id"]
         step_count = state.get("step_count", 0) + 1
+        auth_ok, auth_err, auth_code = await self._check_user_authorized(state.get("user_id"))
+        if not auth_ok:
+            return {
+                "current_step": "operations_agent",
+                "step_count": step_count,
+                "error": auth_err,
+                "error_category": auth_code,
+            }
         deadline = state.get("deadline_monotonic")
         if deadline is not None and time.monotonic() >= deadline:
             return {
@@ -646,6 +708,18 @@ class CopilotGraphNodes:
     async def validate_action_proposal(self, state: AgentState) -> dict[str, Any]:
         """Validate schema, authorization scope, and preconditions before HITL queueing."""
         step_count = state.get("step_count", 0) + 1
+        auth_ok, auth_err, auth_code = await self._check_user_authorized(state.get("user_id"))
+        if not auth_ok:
+            return {
+                "current_step": "validate_action_proposal",
+                "step_count": step_count,
+                "tool_calls": [],
+                "proposed_action": None,
+                "proposal_error": auth_err,
+                "error": auth_err,
+                "error_category": auth_code,
+                "operations_status": OperationsStatus.APPROVAL_FAILED.value,
+            }
         deadline = state.get("deadline_monotonic")
         if deadline is not None and time.monotonic() >= deadline:
             return {
@@ -797,6 +871,15 @@ class CopilotGraphNodes:
     async def prepare_approval_request(self, state: AgentState) -> dict[str, Any]:
         """Persist & commit the ApprovalRequest cleanly BEFORE entering interrupt()."""
         step_count = state.get("step_count", 0) + 1
+        auth_ok, auth_err, auth_code = await self._check_user_authorized(state.get("user_id"))
+        if not auth_ok:
+            return {
+                "current_step": "prepare_approval_request",
+                "step_count": step_count,
+                "error": auth_err,
+                "error_category": auth_code,
+                "operations_status": OperationsStatus.APPROVAL_FAILED.value,
+            }
         proposed = state.get("proposed_action")
         if self._approval_service is None or not proposed:
             return {
@@ -886,6 +969,26 @@ class CopilotGraphNodes:
                     "approval_valid": False,
                     "execution_outcome": "failed",
                     "proposal_error": "Invalid or unauthorized approval actor.",
+                    "operations_status": OperationsStatus.APPROVAL_FAILED.value,
+                }
+            owner_ok, owner_err, _ = await self._check_user_authorized(state.get("user_id"))
+            if not owner_ok:
+                return {
+                    "current_step": "validate_approval_decision",
+                    "step_count": step_count,
+                    "approval_valid": False,
+                    "execution_outcome": "failed",
+                    "proposal_error": owner_err or "Requesting user account is inactive.",
+                    "operations_status": OperationsStatus.APPROVAL_FAILED.value,
+                }
+            actor_ok, actor_err, _ = await self._check_user_authorized(actor_id)
+            if not actor_ok:
+                return {
+                    "current_step": "validate_approval_decision",
+                    "step_count": step_count,
+                    "approval_valid": False,
+                    "execution_outcome": "failed",
+                    "proposal_error": actor_err or "Approving administrator account is inactive.",
                     "operations_status": OperationsStatus.APPROVAL_FAILED.value,
                 }
             return {
@@ -1054,6 +1157,15 @@ class CopilotGraphNodes:
         """Verify completed docs and run user-isolated hybrid search with bounded rewrite."""
         run_id = state["run_id"]
         step_count = state.get("step_count", 0) + 1
+        auth_ok, auth_err, auth_code = await self._check_user_authorized(state.get("user_id"))
+        if not auth_ok:
+            return {
+                "current_step": "retrieve_knowledge_evidence",
+                "step_count": step_count,
+                "error": auth_err,
+                "error_category": auth_code,
+                "knowledge_status": "authorization_revoked",
+            }
         if self._retriever is None or self._doc_repo is None:
             return {
                 "current_step": "retrieve_knowledge_evidence",
@@ -1394,6 +1506,15 @@ class CopilotGraphNodes:
     async def initialize_research(self, state: AgentState) -> dict[str, Any]:
         """Initialize Phase 7 research bounds, provider check, and bounded follow-up context."""
         step_count = state.get("step_count", 0) + 1
+        auth_ok, auth_err, auth_code = await self._check_user_authorized(state.get("user_id"))
+        if not auth_ok:
+            return {
+                "current_step": "initialize_research",
+                "step_count": step_count,
+                "error": auth_err,
+                "error_category": auth_code,
+                "research_status": ResearchReportStatus.FAILED.value,
+            }
         enabled = self._settings.research_enabled if self._settings else True
         provider_ready = (
             enabled and self._search_provider is not None and self._search_provider.is_configured()
@@ -1644,6 +1765,15 @@ class CopilotGraphNodes:
     async def execute_research_searches(self, state: AgentState) -> dict[str, Any]:
         """Run bounded concurrent Tavily web searches within total search and deadline budgets."""
         step_count = state.get("step_count", 0) + 1
+        auth_ok, auth_err, auth_code = await self._check_user_authorized(state.get("user_id"))
+        if not auth_ok:
+            return {
+                "current_step": "execute_research_searches",
+                "step_count": step_count,
+                "error": auth_err,
+                "error_category": auth_code,
+                "research_status": ResearchReportStatus.FAILED.value,
+            }
         max_calls = self._settings.research_max_search_calls if self._settings else 4
         max_concurrent = self._settings.research_max_concurrent_searches if self._settings else 2
         max_results = self._settings.research_max_results_per_search if self._settings else 5
@@ -2253,6 +2383,15 @@ class CopilotGraphNodes:
     async def persist_research_report(self, state: AgentState) -> dict[str, Any]:
         """Persist ResearchReport and ResearchSource records idempotently for this run."""
         step_count = state.get("step_count", 0) + 1
+        auth_ok, auth_err, auth_code = await self._check_user_authorized(state.get("user_id"))
+        if not auth_ok:
+            return {
+                "current_step": "persist_research_report",
+                "step_count": step_count,
+                "error": auth_err,
+                "error_category": auth_code,
+                "research_status": ResearchReportStatus.FAILED.value,
+            }
         stages = list(state.get("research_stages_completed") or [])
         report_raw = state.get("research_report")
         if self._research_service is None or not report_raw:

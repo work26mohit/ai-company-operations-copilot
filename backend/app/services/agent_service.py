@@ -54,6 +54,7 @@ from app.repositories.agent_run_repository import AgentRunRepository
 from app.repositories.approval_repository import ApprovalRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.document_repository import DocumentRepository
+from app.repositories.user_repository import UserRepository
 from app.retrieval.hybrid_retriever import HybridRetrieverService
 from app.schemas.agent import (
     AgentCapabilitiesResponse,
@@ -132,6 +133,7 @@ class AgentExecutionService:
         self._conv_repo = ConversationRepository(db)
         self._approval_repo = ApprovalRepository(db)
         self._doc_repo = doc_repo or DocumentRepository(db)
+        self._user_repo = UserRepository(db)
         self._business_service = business_service or BusinessOperationsService(
             db=db, settings=settings
         )
@@ -237,6 +239,41 @@ class AgentExecutionService:
             },
         )
 
+    async def _assert_active_authorized_user(
+        self,
+        user_id: uuid.UUID,
+        *,
+        expected_role: UserRole | None = None,
+        allow_must_change_password: bool = False,
+        label: str = "User",
+    ) -> User | None:
+        """Re-read authoritative DB user state to block deactivated accounts mid-flight."""
+        if not isinstance(self._db, AsyncSession):
+            return None
+        if not self._db.is_active:
+            await self._db.rollback()
+        fresh = await self._user_repo.get_by_id(user_id, populate_existing=True)
+        if fresh is None or not fresh.is_active:
+            raise AuthorizationError(
+                f"{label} account is inactive or no longer authorized.",
+                error_code="user_account_inactive",
+            )
+        if not allow_must_change_password and fresh.must_change_password:
+            raise AuthorizationError(
+                f"{label} must change their password before continuing.",
+                error_code="password_change_required",
+            )
+        if expected_role is not None and fresh.role != expected_role:
+            raise AuthorizationError(
+                f"{label} authorization role has changed.",
+                error_code="role_authorization_changed",
+            )
+        return fresh
+
+    async def _authorize_user_for_graph(self, user_id: uuid.UUID) -> None:
+        """Graph node callback enforcing active DB user state before sensitive steps."""
+        await self._assert_active_authorized_user(user_id)
+
     def _compile_graph(
         self,
         *,
@@ -254,6 +291,7 @@ class AgentExecutionService:
             settings=self._settings,
             redis_manager=self._redis_manager,
             on_research_routed=on_research_routed,
+            authorize_user_fn=self._authorize_user_for_graph,
             tracer=self._tracer,
         )
 
@@ -495,6 +533,39 @@ class AgentExecutionService:
                     "research_stages_completed": [],
                 }
 
+                try:
+                    await self._assert_active_authorized_user(user.id, expected_role=user.role)
+                except AuthorizationError as auth_exc:
+                    duration_ms = int((time.monotonic() - started) * 1000)
+                    await self._repo.finish_run(
+                        run,
+                        execution_status=AgentRunStatus.FAILED.value,
+                        detected_intent=None,
+                        actual_provider=None,
+                        actual_model=None,
+                        fallback_used=False,
+                        input_tokens=None,
+                        output_tokens=None,
+                        total_tokens=None,
+                        duration_ms=duration_ms,
+                        safe_error_category=auth_exc.error_code,
+                        tool_summaries=[],
+                        estimated_cost_usd=self._compute_run_cost_usd(run_id_str=run_id_str),
+                    )
+                    await SecurityAuditService(db=self._db).record_event(
+                        event_category="account_security",
+                        severity=SecuritySeverity.HIGH,
+                        policy_id="sec.agent.deactivated_user",
+                        reason_code=auth_exc.error_code,
+                        action_outcome="blocked",
+                        user_id=user.id,
+                        agent_run_id=run.id,
+                        route_path="/api/v1/agents/run",
+                        duration_ms=duration_ms,
+                    )
+                    await self._db.commit()
+                    raise
+
                 graph = self._compile_graph(on_research_routed=_on_research_routed)
                 final_state: dict[str, Any] = {}
                 semaphore = _get_agent_semaphore(self._settings.agent_max_concurrent_runs)
@@ -679,6 +750,17 @@ class AgentExecutionService:
                 has_interrupt = bool(final_state.get("__interrupt__")) or bool(
                     final_state.get("pending_approval")
                 )
+                post_run_auth_error: AuthorizationError | None = None
+                try:
+                    await self._assert_active_authorized_user(user.id, expected_role=user.role)
+                except AuthorizationError as auth_exc:
+                    post_run_auth_error = auth_exc
+                    if not has_error:
+                        has_error = True
+                        error_category = auth_exc.error_code
+                        final_state["error"] = auth_exc.message
+                        final_state["error_category"] = auth_exc.error_code
+                        has_interrupt = False
 
                 if has_error or limit_reached:
                     execution_status = AgentRunStatus.FAILED.value
@@ -816,6 +898,22 @@ class AgentExecutionService:
                 )
 
                 audit_svc = SecurityAuditService(db=self._db)
+                if post_run_auth_error is not None or error_category in (
+                    "user_account_inactive",
+                    "password_change_required",
+                    "role_authorization_changed",
+                ):
+                    await audit_svc.record_event(
+                        event_category="account_security",
+                        severity=SecuritySeverity.HIGH,
+                        policy_id="sec.agent.deactivated_user",
+                        reason_code=str(error_category or "user_account_inactive"),
+                        action_outcome="blocked",
+                        user_id=user.id,
+                        agent_run_id=run.id,
+                        route_path="/api/v1/agents/run",
+                        duration_ms=duration_ms,
+                    )
                 if guardrail_action in (
                     GuardrailAction.BLOCKED.value,
                     GuardrailAction.REQUIRES_REVIEW.value,
@@ -903,7 +1001,15 @@ class AgentExecutionService:
                 if has_error:
                     if rate_limit_box["exc"] is not None:
                         raise rate_limit_box["exc"]
+                    if post_run_auth_error is not None:
+                        raise post_run_auth_error
                     safe_error = str(final_state.get("error") or "Agent execution failed")
+                    if error_category in (
+                        "user_account_inactive",
+                        "password_change_required",
+                        "role_authorization_changed",
+                    ):
+                        raise AuthorizationError(safe_error, error_code=str(error_category))
                     if error_category in (
                         "direct_prompt_injection_detected",
                         "input_secret_detected",
@@ -1225,6 +1331,11 @@ class AgentExecutionService:
                     decision=decision,
                     reason=reason,
                 )
+                await self._assert_active_authorized_user(
+                    actor.id,
+                    expected_role=UserRole.ADMIN,
+                    label="Administrator",
+                )
                 text, outcome_status, ref_count = await self._resume_or_fallback(
                     thread_id=updated_req.thread_id,
                     approval_id=updated_req.id,
@@ -1276,6 +1387,11 @@ class AgentExecutionService:
                     actor=actor,
                     reason=reason,
                 )
+                await self._assert_active_authorized_user(
+                    actor.id,
+                    expected_role=actor.role,
+                    label="Requesting user",
+                )
                 text, outcome_status, ref_count = await self._resume_or_fallback(
                     thread_id=cancelled_req.thread_id,
                     approval_id=cancelled_req.id,
@@ -1324,6 +1440,11 @@ class AgentExecutionService:
                 operation_timeout_seconds=self._settings.redis_operation_timeout_seconds,
                 key_prefix=self._settings.redis_key_prefix,
             ):
+                await self._assert_active_authorized_user(
+                    actor.id,
+                    expected_role=UserRole.ADMIN,
+                    label="Administrator",
+                )
                 await self._approval_service.expire_overdue_requests()
                 fresh = await self._approval_repo.get_by_id(approval_id=approval_id)
                 if fresh is None:

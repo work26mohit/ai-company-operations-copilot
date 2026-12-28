@@ -12,6 +12,7 @@ import {
   SearchCheck,
   Settings,
   ShieldCheck,
+  Users,
   Wrench,
   X,
   type LucideIcon,
@@ -38,6 +39,7 @@ const NAV_ITEMS: NavItem[] = [
   { label: 'Operations Data', to: '/operations', icon: Wrench },
   { label: 'Research Agent', to: '/research', icon: SearchCheck },
   { label: 'Evaluation', to: '/evaluations', icon: FlaskConical, adminOnly: true },
+  { label: 'User Management', to: '/users', icon: Users, adminOnly: true },
   { label: 'Settings', to: '/profile', icon: Settings },
 ]
 

@@ -13,6 +13,7 @@ from app.core.config import Settings
 from app.core.exceptions import ConflictError, ExternalServiceError, ValidationAppError
 from app.models.document import Document, DocumentProcessingStatus
 from app.models.document_chunk import DocumentChunk
+from app.models.user import User
 from app.retrieval.bm25_store import Bm25IndexStore
 from app.retrieval.embeddings import EmbeddingProvider, get_embedding_provider
 from app.retrieval.faiss_store import FaissIndexStore, IndexCompatibilityError
@@ -117,8 +118,22 @@ class IngestionPipelineService:
             )
             claimed = db.execute(stmt).first()
             if claimed is not None:
+                owner_id = uuid.UUID(str(claimed[0]))
+                owner = db.get(User, owner_id)
+                if owner is None or not owner.is_active:
+                    db.execute(
+                        update(Document)
+                        .where(Document.id == document_id)
+                        .values(
+                            processing_status=DocumentProcessingStatus.FAILED,
+                            processing_error="Owner account is inactive.",
+                            updated_at=now,
+                        )
+                    )
+                    db.commit()
+                    return DocumentProcessingStatus.FAILED
                 db.commit()
-                return uuid.UUID(str(claimed[0])), str(claimed[1]), str(claimed[2])
+                return owner_id, str(claimed[1]), str(claimed[2])
 
             existing = db.get(Document, document_id)
             if existing is None:

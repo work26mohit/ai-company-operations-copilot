@@ -3,8 +3,40 @@ import type { AuthResponse } from '../../types/auth'
 import { getCookie } from '../../utils/cookies'
 import { clearAccessToken, getAccessToken, setAccessToken } from '../auth/tokenStore'
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL?.toString().trim() || 'http://localhost:8000/api/v1'
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1'])
+
+export function resolveApiBaseUrl(
+  configuredUrl: string | undefined = import.meta.env.VITE_API_BASE_URL?.toString(),
+  currentHostname: string | undefined = typeof window !== 'undefined'
+    ? window.location.hostname
+    : undefined,
+): string {
+  const raw = configuredUrl?.trim()
+  if (!raw) {
+    return '/api/v1'
+  }
+  if (raw.startsWith('/')) {
+    return raw
+  }
+  try {
+    const parsed = new URL(raw)
+    if (
+      currentHostname &&
+      LOOPBACK_HOSTS.has(parsed.hostname) &&
+      LOOPBACK_HOSTS.has(currentHostname) &&
+      parsed.hostname !== currentHostname
+    ) {
+      // Align loopback hosts (localhost vs 127.0.0.1) so CSRF & HttpOnly cookies share origin scope.
+      parsed.hostname = currentHostname
+      return parsed.toString().replace(/\/+$/, '')
+    }
+  } catch {
+    // Preserve non-URL configured base strings unchanged.
+  }
+  return raw.replace(/\/+$/, '')
+}
+
+const API_BASE_URL = resolveApiBaseUrl()
 
 const CSRF_COOKIE_NAME = 'copilot_csrf_token'
 
@@ -29,6 +61,11 @@ export function registerUnauthorizedHandler(handler: () => void): void {
 }
 
 const AUTH_NO_RETRY_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout']
+const NON_SESSION_401_ERROR_CODES = new Set([
+  'invalid_current_password',
+  'invalid_admin_password',
+  'invalid_credentials',
+])
 
 async function _executeRefreshRequest(): Promise<AuthResponse | null> {
   try {
@@ -63,7 +100,11 @@ export async function performSingleFlightRefresh(): Promise<AuthResponse | null>
     try {
       const webLocks = typeof navigator !== 'undefined' ? navigator.locks : undefined
       if (webLocks && typeof webLocks.request === 'function') {
-        return await webLocks.request('copilot_auth_refresh', async () => _executeRefreshRequest())
+        try {
+          return await webLocks.request('copilot_auth_refresh', async () => _executeRefreshRequest())
+        } catch {
+          return await _executeRefreshRequest()
+        }
       }
       return await _executeRefreshRequest()
     } finally {
@@ -102,12 +143,17 @@ apiClient.interceptors.response.use(
     const isAuthLifecycleEndpoint = AUTH_NO_RETRY_PATHS.some((path) =>
       requestUrl.includes(path),
     )
+    const responseData = error.response?.data as { code?: unknown } | undefined
+    const errorCode = typeof responseData?.code === 'string' ? responseData.code.trim() : null
+    const isNonSessionAuthError =
+      errorCode !== null && NON_SESSION_401_ERROR_CODES.has(errorCode)
 
     if (
       status === 401 &&
       originalRequest &&
       !originalRequest._retry &&
-      !isAuthLifecycleEndpoint
+      !isAuthLifecycleEndpoint &&
+      !isNonSessionAuthError
     ) {
       originalRequest._retry = true
       const refreshed = await performSingleFlightRefresh()
